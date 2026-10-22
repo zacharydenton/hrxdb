@@ -134,7 +134,9 @@ file is synced before hard-link publication. Keep index
 files immutable while open. This format is separate from native corpus snapshots.
 
 For each query, the worker selects the nearest `nprobe` centroids on the CPU,
-reads those lists in file order and uploads at most `block_rows` records at once
+using partial selection with list-ID tie breaking. Exhaustive searches skip
+centroid scoring. The worker reads selected lists in file order and uploads
+at most `block_rows` records at once
 (rounded up to 256 rows). GPU scoring and top-k return only a small candidate
 list per block. CPU merging orders results by score, then original insertion ID.
 `search_excluding` accepts original IDs and applies exclusions before block top-k.

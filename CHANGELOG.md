@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Skip centroid scoring for exhaustive disk searches and partially select
+  approximate-search lists, preserving deterministic routing and file order.
+
 - Merge disk block top-k results in linear time using reusable bounded host
   scratch, preserving score ordering, insertion-ID ties and signed zeros.
 

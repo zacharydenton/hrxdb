@@ -2,6 +2,7 @@
 use crate::*;
 mod cache;
 mod merge;
+mod routing;
 use cache::BlockCache;
 use std::{
     fs::{File, OpenOptions},
@@ -509,26 +510,7 @@ impl DiskSearcher {
             return Err(invalid("excluded ID outside disk index"));
         }
         let excluded: std::collections::HashSet<_> = excluded.iter().copied().collect();
-        let mut lists: Vec<_> = self
-            .index
-            .centroids
-            .chunks_exact(self.index.dimensions)
-            .enumerate()
-            .map(|(i, center)| {
-                (
-                    i,
-                    query
-                        .iter()
-                        .zip(center)
-                        .map(|(&u, &v)| u as f64 * v as f64)
-                        .sum::<f64>(),
-                )
-            })
-            .collect();
-        lists.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        lists.truncate(nprobe);
-        // Physical order improves I/O locality; result ordering is independent.
-        lists.sort_unstable_by_key(|v| v.0);
+        let lists = routing::select(query, &self.index.centroids, self.index.dimensions, nprobe);
         let record_bytes = self.index.padded * 2 + 8;
         let mut result = Vec::with_capacity(k);
         let mut merge_scratch = Vec::with_capacity(k);
@@ -540,7 +522,7 @@ impl DiskSearcher {
         let capacity = self.capacity;
         let selected: Vec<_> = lists
             .into_iter()
-            .map(|(list, _)| (list, self.index.offsets[list], self.index.counts[list]))
+            .map(|list| (list, self.index.offsets[list], self.index.counts[list]))
             .collect();
         // Protect snapshot hits until consumed: a preceding miss must not
         // evict a block that the reader has already planned to skip.
