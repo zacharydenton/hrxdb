@@ -3,7 +3,7 @@ use half::f16;
 use hrxdb::{Neighbor, ScanConfig, Searcher};
 
 #[test]
-#[ignore = "requires gfx1151"]
+#[ignore = "requires gfx1151 or gfx906"]
 fn index_moves_to_worker_after_query() -> hrxdb::Result<()> {
     let device = hrxdb::Device::open(0)?;
     let mut db = Searcher::build(&device, 3, [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])?;
@@ -28,7 +28,7 @@ fn index_moves_to_worker_after_query() -> hrxdb::Result<()> {
 }
 
 #[test]
-#[ignore = "requires gfx1151"]
+#[ignore = "requires gfx1151 or gfx906"]
 fn batch_matches_individual_queries() -> hrxdb::Result<()> {
     let device = hrxdb::Device::open(0)?;
     let rows: Vec<_> = (0..2057).map(|i| row(i, 127)).collect();
@@ -123,7 +123,7 @@ fn reference(rows: &[Vec<f32>], query: &[f32]) -> Vec<Neighbor> {
 }
 
 #[test]
-#[ignore = "requires gfx1151"]
+#[ignore = "requires gfx1151 or gfx906"]
 fn all_schedules_match_cpu() -> hrxdb::Result<()> {
     let device = hrx::Device::open(0)?;
     for dimensions in [1, 127, 384, 769] {
@@ -160,7 +160,7 @@ fn all_schedules_match_cpu() -> hrxdb::Result<()> {
 }
 
 #[test]
-#[ignore = "requires gfx1151"]
+#[ignore = "requires gfx1151 or gfx906"]
 fn small_empty_invalid_and_ties() -> hrxdb::Result<()> {
     let device = hrx::Device::open(0)?;
     for n in [0, 1, 3, 31, 32, 33, 1023, 1024, 1025, 32769] {
@@ -190,7 +190,7 @@ fn small_empty_invalid_and_ties() -> hrxdb::Result<()> {
 }
 
 #[test]
-#[ignore = "requires gfx1151"]
+#[ignore = "requires gfx1151 or gfx906"]
 fn fp16_ingestion_and_reusable_scores() -> hrxdb::Result<()> {
     let device = hrxdb::Device::open(0)?;
     // Cross an ingestion chunk boundary and a selection partition boundary.
@@ -294,7 +294,7 @@ fn check_boundary_gather(corpus: &hrxdb::Corpus, special: &[usize; 4]) -> hrxdb:
 }
 
 #[test]
-#[ignore = "requires gfx1151, allocates 7.8 GB"]
+#[ignore = "requires gfx1151 or gfx906, allocates 7.8 GB"]
 fn ten_million_rows_cross_four_gib() -> hrxdb::Result<()> {
     const N: usize = 10_000_000;
     const D: usize = 384;
@@ -330,7 +330,7 @@ fn ten_million_rows_cross_four_gib() -> hrxdb::Result<()> {
 }
 
 #[test]
-#[ignore = "requires gfx1151"]
+#[ignore = "requires gfx1151 or gfx906"]
 fn exclusions_compose_with_large_k_and_reset_between_queries() -> hrxdb::Result<()> {
     let device = hrxdb::Device::open(0)?;
     let rows: Vec<_> = (0..4099).map(|i| row(i, 3)).collect();
@@ -395,7 +395,7 @@ fn exclusions_compose_with_large_k_and_reset_between_queries() -> hrxdb::Result<
 }
 
 #[test]
-#[ignore = "requires gfx1151, allocates about 9.4 GB"]
+#[ignore = "requires gfx1151 or gfx906, allocates about 9.4 GB"]
 fn faces_corpus_shards_past_two_to_32_elements() -> hrxdb::Result<()> {
     const N: usize = 8_942_135;
     const D: usize = 512;

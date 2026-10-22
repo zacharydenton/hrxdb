@@ -84,3 +84,77 @@ See the [API and execution guide](../docs/guide.md) for buffer layouts,
 normalization, exclusions, memory limits, and synchronization contracts.
 See the [API reference](https://docs.rs/hrxdb/0.3.1/hrxdb/), or generate it locally
 with `cargo doc --locked --no-deps --open`.
+
+## Disk-backed IVF search
+
+`DiskIndex` keeps postings on disk and uses a bounded GPU block. It works on
+`gfx906` and `gfx1151`; it does not reload a native `Corpus::save` snapshot into
+VRAM. Building and opening an index require no GPU.
+
+```rust,no_run
+use hrxdb::{Device, DiskBuildOptions, DiskIndex, DiskSearchOptions};
+# fn main() -> hrxdb::Result<()> {
+let index = DiskIndex::build(
+    "vectors.ivf", 3,
+    [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]],
+    DiskBuildOptions { lists: 2, training_rows: 3, iterations: 4 },
+)?;
+let lists = index.lists();
+let device = Device::open(0)?;
+let mut worker = index.searcher(&device, DiskSearchOptions {
+    block_rows: 65_536,
+    memory_budget: 512 * 1024 * 1024,
+})?;
+let exact = worker.search(&[1.0, 0.0, 0.0], 2, lists)?;
+let approximate = worker.search(&[1.0, 0.0, 0.0], 2, 1)?;
+println!("{:?}", worker.stats());
+# let _ = (exact, approximate);
+# Ok(())
+# }
+```
+
+The builder normalizes and quantizes vectors using the resident corpus encoding.
+A bounded, deterministic reservoir sample trains spherical k-means centroids on
+the CPU. Rows are assigned to contiguous posting lists, each ordered by original
+insertion ID. Each posting stores a u32 ID, FP32 inverse norm and padded FP16 row.
+Centroids and a list-count directory precede the payload in a versioned,
+little-endian file. Original insertion positions remain public IDs.
+
+The builder consumes its input once, spools vectors and assignments to temporary
+files, then scatters records into the final list layout. Temporary files are
+created beside the destination and removed on success or failure. Disk usage
+peaks near twice the final payload plus four bytes per row. Training RAM scales
+with `training_rows * dimensions` and `lists * dimensions`, not corpus size.
+The initial builder uses per-row seeks; bulk construction throughput is not yet
+tuned. At least `lists` rows are required. Publication refuses an existing
+filename; the complete file is synced before hard-link publication. Keep index
+files immutable while open. This format is separate from native corpus snapshots.
+
+For each query, the worker selects the nearest `nprobe` centroids on the CPU,
+reads those lists in file order and uploads at most `block_rows` records at once
+(rounded up to 256 rows). GPU scoring and top-k return only a small candidate
+list per block. CPU merging orders results by score, then original insertion ID.
+`search_excluding` accepts original IDs and applies exclusions before block top-k.
+Probing every list is exhaustive over stored FP16 vectors. Probing fewer lists
+is approximate and can miss true neighbors; measure recall on your own queries.
+One-list indexes provide a streaming exact-search baseline.
+
+`memory_budget` charges managed GPU storage, shared workspace and retained upload
+staging through an HRX budget. Compiler/driver allocations, native internal
+transfer staging, CPU buffers and the OS page cache are additional memory.
+`reserved_bytes()` reports managed usage; staging may grow during warmup.
+CPU read/deinterleave buffers scale with block size. `stats()` reports visited
+lists, rows, payload bytes and blocks for the last successful query. Bytes count
+logical file reads even when the OS serves them from its page cache.
+
+This first implementation performs blocking block reads and transfers and does
+not add an application-level cache, prefetch, double buffering, disk mutation,
+compression or product quantization. Existing resident snapshot/mutation APIs
+remain available independently. Benchmark end-to-end disk latency and recall;
+resident Strix Halo timings do not predict this path's performance.
+
+Run the example with a new destination filename:
+
+```sh
+cargo run --locked --release --example disk_search -- /tmp/example.ivf
+```

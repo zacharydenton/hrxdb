@@ -35,7 +35,7 @@ fn bindings(corpus: &Corpus) -> Result<Vec<Vec<u8>>> {
 }
 
 #[test]
-#[ignore = "requires gfx1151"]
+#[ignore = "requires gfx1151 or gfx906"]
 fn native_round_trip_preserves_snapshots_and_search() -> Result<()> {
     let context = ModelContext::new(RuntimeOptions::default())?;
     let path = Temp::new();
@@ -75,7 +75,7 @@ fn native_round_trip_preserves_snapshots_and_search() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires gfx1151"]
+#[ignore = "requires gfx1151 or gfx906"]
 fn load_charges_and_releases_the_context_budget() -> Result<()> {
     let path = Temp::new();
     let context = ModelContext::new(RuntimeOptions::default())?;

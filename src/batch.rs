@@ -305,8 +305,8 @@ impl Searcher {
     ///
     /// `queries` contains `batch_size * self.dimensions()` components. Results
     /// retain query order and use the same score/ID ordering as [`Self::search`].
-    /// A tiled FP16 WMMA kernel reuses each corpus tile across the batch on the
-    /// matrix cores; device selection maintains one running top-k per query, and
+    /// gfx1151 uses a tiled FP16 WMMA kernel; gfx906 uses a wave64 SIMT
+    /// kernel. Device selection maintains one running top-k per query, and
     /// after the first tile sorts only the rows that beat each query's running
     /// k-th score. No full corpus × batch score matrix or host-side selection is
     /// used. Queries are normalized in FP32, then narrowed to FP16 for the scan,
@@ -801,7 +801,7 @@ mod tests {
     use super::*;
 
     #[test]
-    #[ignore = "requires gfx1151"]
+    #[ignore = "requires gfx1151 or gfx906"]
     fn cached_batch_replays_follow_queries_shapes_masks_and_snapshots() -> Result<()> {
         let device = Device::open(0)?;
         let mut corpus = Corpus::build(
@@ -914,7 +914,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires gfx1151"]
+    #[ignore = "requires gfx1151 or gfx906"]
     fn shorter_final_dispatch_has_correct_scores_and_ids() -> Result<()> {
         let device = Device::open(0)?;
         for tail in [1usize, 2, 3, 4, 31, 65, 66, 67] {
@@ -1013,7 +1013,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires gfx1151"]
+    #[ignore = "requires gfx1151 or gfx906"]
     fn tiled_batches_merge_global_ids_and_shared_exclusions() -> Result<()> {
         let device = Device::open(0)?;
         let rows: Vec<_> = (0..2065)
@@ -1058,7 +1058,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires gfx1151"]
+    #[ignore = "requires gfx1151 or gfx906"]
     fn batch_validates_all_queries_and_reuses_workspace() -> Result<()> {
         let device = Device::open(0)?;
         let mut db = Searcher::build(&device, 3, [[1.0, 0.0, 0.0]; 67])?;
@@ -1104,7 +1104,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires gfx1151"]
+    #[ignore = "requires gfx1151 or gfx906"]
     fn batch_scores_match_fp16_cpu_reference() -> Result<()> {
         let device = Device::open(0)?;
         for d in [1usize, 3, 127, 769] {

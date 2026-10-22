@@ -1,0 +1,193 @@
+// Wave64 SIMT baseline: each workgroup scores a 64-row by 64-query tile.
+// Each lane owns a row; each of four waves handles sixteen query columns.
+// Query narrowing, packed wide batches, exclusions and threshold candidates
+// preserve the host batch pipeline's layouts without matrix instructions.
+amdgpu.target<gfx906> @target {subgroup_size = 64}
+config.decl @db.batch : %value: index where [range(%value, 8, 256), multiple_of(%value, 8)]
+config.decl @db.scan.dimensions : %value: index where [range(%value, 128, 16384), multiple_of(%value, 128)]
+template.decl @db.batch.keep(%prune: index, %score: f32, %threshold: f32, %query: index, %row: index, %global_base: index, %capacity_arg: i32, %counts: buffer, %candidate_scores: buffer, %candidate_ids: buffer)
+template.def<@db.batch.keep> @db.batch.dense(%prune: index, %score: f32, %threshold: f32, %query: index, %row: index, %global_base: index, %capacity_arg: i32, %counts: buffer, %candidate_scores: buffer, %candidate_ids: buffer) where [eq(%prune, 0)] {
+  template.return
+}
+template.def<@db.batch.keep> @db.batch.pruned(%prune: index, %score: f32, %threshold: f32, %query: index, %row: index, %global_base: index, %capacity_arg: i32, %counts: buffer, %candidate_scores: buffer, %candidate_ids: buffer) where [eq(%prune, 1)] {
+  %above = scalar.cmpf ogt, %score, %threshold : f32
+  scf.if %above {
+    %zero = index.constant 0 : offset
+    %width = config.get @db.batch : index
+    %capacity0 = index.cast %capacity_arg : i32 to index
+    %capacity = index.assume %capacity0 [range(%capacity0, 1, 65536)] : index
+    %size = index.mul %width, %capacity : index
+    %nv = buffer.view %counts[%zero] : buffer -> view<[%width]xi32>
+    %sv = buffer.view %candidate_scores[%zero] : buffer -> view<[%size]xf32>
+    %iv = buffer.view %candidate_ids[%zero] : buffer -> view<[%size]xi32>
+    %one = scalar.constant 1 : i32
+    %slot32 = view.atomic.rmw<addi> %one, %nv[%query] {ordering = relaxed, scope = device} : i32, view<[%width]xi32> -> i32
+    %slot0 = index.cast %slot32 : i32 to index
+    %fits = index.cmp ult, %slot0, %capacity : index
+    scf.if %fits {
+      %slot = index.assume %slot0 [range(%slot0, 0, 65535), lt(%slot0, %capacity)] : index
+      %base = index.mul %query, %capacity : index
+      %out0 = index.add %base, %slot : index
+      %out = index.assume %out0 [range(%out0, 0, 16777215), lt(%out0, %size)] : index
+      %global = index.add %global_base, %row : index
+      %id = index.cast %global : index to i32
+      view.store %score, %sv[%out] : f32, view<[%size]xf32>
+      view.store %id, %iv[%out] : i32, view<[%size]xi32>
+    }
+  }
+  template.return
+}
+
+template.decl @db.batch.scan(%prune: index, %count_arg: i32, %masked_arg: i32, %row_base_arg: i32, %total_arg: i32, %queries_arg: i32, %k_arg: i32, %capacity_arg: i32, %data: buffer, %queries: buffer, %norms: buffer, %bitmap: buffer, %scores: buffer, %running: buffer, %counts: buffer, %candidate_scores: buffer, %candidate_ids: buffer)
+template.def<@db.batch.scan> @db.batch.simt(%prune: index, %count_arg: i32, %masked_arg: i32, %row_base_arg: i32, %total_arg: i32, %queries_arg: i32, %k_arg: i32, %capacity_arg: i32, %data: buffer, %queries: buffer, %norms: buffer, %bitmap: buffer, %scores: buffer, %running: buffer, %counts: buffer, %candidate_scores: buffer, %candidate_ids: buffer) {
+  %zero = index.constant 0 : offset
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %c64 = index.constant 64 : index
+  %c63 = index.constant 63 : index
+  %c128 = index.constant 128 : index
+  %batch = config.get @db.batch : index
+  %d = config.get @db.scan.dimensions : index
+  %raw = index.cast %count_arg : i32 to index
+  %count = index.assume %raw [range(%raw, 1, 262144)] : index
+  %total0 = index.cast %total_arg : i32 to index
+  %total = index.assume %total0 [range(%total0, 1, 1073741824)] : index
+  %base0 = index.cast %row_base_arg : i32 to index
+  %base = index.assume %base0 [range(%base0, 0, 1073741823)] : index
+  %linear = kernel.workgroup.id<x> : index
+  %rounded = index.add %batch, %c63 : index
+  %query_groups = index.div %rounded, %c64 : index
+  %row_group = index.div %linear, %query_groups : index
+  %query_group = index.rem %linear, %query_groups : index
+  %row_base = index.mul %row_group, %c64 : index
+  %lane = kernel.subgroup.lane.id : index
+  %row0 = index.add %row_base, %lane : index
+  %valid = index.cmp ult, %row0, %count : index
+  %wave = kernel.subgroup.id : index
+  %wave_col = index.mul %wave, %c16 : index
+  %query_base0 = index.mul %query_group, %c64 : index
+  %query_base = index.add %query_base0, %wave_col : index
+  %dv = buffer.view %data[%zero] : buffer -> view<[%count]x[%d]xf16>
+  %qv = buffer.view %queries[%zero] : buffer -> view<[%d]x[%batch]xf32>
+  %pqv = buffer.view %queries[%zero] : buffer -> view<[%batch]x[%d]xf16>
+  %nv = buffer.view %norms[%zero] : buffer -> view<[%count]xf32>
+  %sv = buffer.view %scores[%zero] : buffer -> view<[%batch]x[%count]xf32>
+  %c31 = index.constant 31 : index
+  %nr = index.add %total, %c31 : index
+  %words = index.div %nr, %c32 : index
+  %bv = buffer.view %bitmap[%zero] : buffer -> view<[%words]xi32>
+  %packed = index.cmp uge, %batch, %c128 : index
+  %izero = scalar.constant 0 : i32
+  %masked = scalar.cmpi ne, %masked_arg, %izero : i32
+  %fzero = scalar.constant 0.0 : f32
+  %badbits = scalar.constant -8388608 : i32
+  %neg = scalar.bitcast %badbits : i32 to f32
+  scf.if %valid {
+    %row = index.assume %row0 [range(%row0, 0, 262143), lt(%row0, %count)] : index
+    %inverse = view.load %nv[%row] : view<[%count]xf32> -> f32
+    %global = index.add %base, %row : index
+    %excluded = scf.if %masked -> (i1) {
+      %word0 = index.div %global, %c32 : index
+      %word = index.assume %word0 [range(%word0, 0, 33554431), lt(%word0, %words)] : index
+      %bit = index.rem %global, %c32 : index
+      %bits = view.load %bv[%word] : view<[%words]xi32> -> i32
+      %shift = index.cast %bit : index to i32
+      %shifted = scalar.shrui %bits, %shift : i32
+      %one = scalar.constant 1 : i32
+      %flag = scalar.andi %shifted, %one : i32
+      %test = scalar.cmpi ne, %flag, %izero : i32
+      scf.yield %test : i1
+    } else {
+      %no = scalar.constant false : i1
+      scf.yield %no : i1
+    }
+    scf.for %j = [%c0 to %c16 step %c1] {
+      %q0 = index.add %query_base, %j : index
+      %live = index.cmp ult, %q0, %batch : index
+      scf.if %live {
+        %q = index.assume %q0 [range(%q0, 0, 255), lt(%q0, %batch)] : index
+        %sum = scf.for %col = [%c0 to %d step %c1](%acc = %fzero : f32) -> (f32) {
+          %xh = view.load %dv[%row, %col] : view<[%count]x[%d]xf16> -> f16
+          %x = scalar.extf %xh : f16 to f32
+          %qh = scf.if %packed -> (f16) {
+            %v = view.load %pqv[%q, %col] : view<[%batch]x[%d]xf16> -> f16
+            scf.yield %v : f16
+          } else {
+            %v = view.load %qv[%col, %q] : view<[%d]x[%batch]xf32> -> f32
+            %h = scalar.fptrunc %v : f32 to f16
+            scf.yield %h : f16
+          }
+          %y = scalar.extf %qh : f16 to f32
+          %product = scalar.mulf %x, %y : f32
+          %next = scalar.addf %acc, %product : f32
+          scf.yield %next : f32
+        }
+        %cosine = scalar.mulf %sum, %inverse : f32
+        %score = scf.select %excluded, %neg, %cosine : f32
+        view.store %score, %sv[%q, %row] : f32, view<[%batch]x[%count]xf32>
+        %pruning = index.cmp eq, %prune, %c1 : index
+        scf.if %pruning {
+          %n0 = index.cast %queries_arg : i32 to index
+          %n = index.assume %n0 [range(%n0, 1, 256)] : index
+          %active = index.cmp ult, %q, %n : index
+          scf.if %active {
+            %k0 = index.cast %k_arg : i32 to index
+            %topk = index.assume %k0 [range(%k0, 1, 1024)] : index
+            %size = index.mul %n, %topk : index
+            %rv = buffer.view %running[%zero] : buffer -> view<[%size]xf32>
+            %qb = index.mul %q, %topk : index
+            %qe = index.add %qb, %topk : index
+            %last0 = index.sub %qe, %c1 : index
+            %last = index.assume %last0 [range(%last0, 0, 262143), lt(%last0, %size)] : index
+            %threshold = view.load %rv[%last] : view<[%size]xf32> -> f32
+            template.apply<@db.batch.keep>(%prune, %score, %threshold, %q, %row, %base, %capacity_arg, %counts, %candidate_scores, %candidate_ids) : (index, f32, f32, index, index, index, i32, buffer, buffer, buffer) -> ()
+          }
+        }
+      }
+    }
+  }
+  template.return
+}
+
+kernel.def target(@target) export("batch_scan") @batch_scan(%count_arg: i32) {
+  %one = index.constant 1 : index
+  %threads = index.constant 256 : index
+  %rows = index.constant 64 : index
+  %extra = index.constant 63 : index
+  %raw = index.cast %count_arg : i32 to index
+  %count = index.assume %raw [range(%raw, 1, 262144)] : index
+  %rounded = index.add %count, %extra : index
+  %groups = index.div %rounded, %rows : index
+  %batch = config.get @db.batch : index
+  %batch_rounded = index.add %batch, %extra : index
+  %query_groups = index.div %batch_rounded, %rows : index
+  %total_groups = index.mul %groups, %query_groups : index
+  kernel.launch.config workgroups(%total_groups, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%count_arg: i32, %masked_arg: i32, %row_base_arg: i32, %total_arg: i32, %data: buffer, %queries: buffer, %norms: buffer, %bitmap: buffer, %scores: buffer) {
+  %mode = index.constant 0 : index
+  %unused = scalar.constant 0 : i32
+  template.apply<@db.batch.scan>(%mode, %count_arg, %masked_arg, %row_base_arg, %total_arg, %unused, %unused, %unused, %data, %queries, %norms, %bitmap, %scores, %scores, %scores, %scores, %scores) : (index, i32, i32, i32, i32, i32, i32, i32, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer) -> ()
+  kernel.return
+}
+
+kernel.def target(@target) export("batch_scan_pruned") @batch_scan_pruned(%count_arg: i32) {
+  %one = index.constant 1 : index
+  %threads = index.constant 256 : index
+  %rows = index.constant 64 : index
+  %extra = index.constant 63 : index
+  %raw = index.cast %count_arg : i32 to index
+  %count = index.assume %raw [range(%raw, 1, 262144)] : index
+  %rounded = index.add %count, %extra : index
+  %groups = index.div %rounded, %rows : index
+  %batch = config.get @db.batch : index
+  %batch_rounded = index.add %batch, %extra : index
+  %query_groups = index.div %batch_rounded, %rows : index
+  %total_groups = index.mul %groups, %query_groups : index
+  kernel.launch.config workgroups(%total_groups, %one, %one) workgroup_size(%threads, %one, %one) : index
+} launch(%count_arg: i32, %masked_arg: i32, %row_base_arg: i32, %total_arg: i32, %queries_arg: i32, %k_arg: i32, %capacity_arg: i32, %data: buffer, %queries: buffer, %norms: buffer, %bitmap: buffer, %scores: buffer, %running: buffer, %counts: buffer, %candidate_scores: buffer, %candidate_ids: buffer) {
+  %mode = index.constant 1 : index
+  template.apply<@db.batch.scan>(%mode, %count_arg, %masked_arg, %row_base_arg, %total_arg, %queries_arg, %k_arg, %capacity_arg, %data, %queries, %norms, %bitmap, %scores, %running, %counts, %candidate_scores, %candidate_ids) : (index, i32, i32, i32, i32, i32, i32, i32, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer, buffer) -> ()
+  kernel.return
+}

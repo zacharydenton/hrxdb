@@ -1,6 +1,7 @@
 # hrxdb
 
-An embedded GPU vector index for AMD Strix Halo, written in Rust.
+An embedded GPU vector index for AMD Strix Halo (`gfx1151`) and Radeon VII /
+Vega 20 (`gfx906`), written in Rust.
 [Loom](https://github.com/ROCm/hrx-system) kernels perform cosine search and
 top-k; [HRX](https://github.com/zacharydenton/hrx-rs) owns the resident buffers
 and executes the work. Custom kernels can use the same corpus without reading
@@ -23,6 +24,7 @@ speedup comparison. [Results and methodology](results/README.md).
 - Up to 256 queries per batch and top-k up to 1,024.
 - Append and update snapshots while existing readers keep their original rows.
 - Shared corpus handles, independent search workspaces and native snapshot files.
+- Disk-backed IVF indexes with bounded GPU blocks, exhaustive or approximate search.
 - Device queries, row gathering and custom scoring followed by GPU top-k.
 
 Search is exact over the stored representation; quantization can change rankings
@@ -31,7 +33,9 @@ the application.
 
 ## Quick start
 
-Requires Rust 1.91+, Linux x86-64 and Strix Halo (`gfx1151`).
+Requires Rust 1.91+, Linux x86-64 and a supported AMD GPU (`gfx1151` or `gfx906`).
+The gfx906 and disk APIs are unreleased checkout features; this checkout pins
+HRX to an upstream commit with VRAM placement support.
 
 ```toml
 [dependencies]
@@ -87,7 +91,10 @@ CPU checks need no GPU. Hardware tests run separately:
 HRX_OFFLINE=1 cargo test --locked --release -- --ignored --test-threads=1 --skip batch::bench
 ```
 
-The largest test allocates about 9.4 GB.
+The largest test allocates about 9.4 GB. gfx906 uses wave64 scan/selection and
+a SIMT batch kernel; its batch performance has not been tuned to match Strix
+Halo WMMA. See [disk-backed IVF search](docs/storage.md#disk-backed-ivf-search)
+for datasets larger than VRAM.
 [Profiling](docs/profiling.md) · [Contributing](CONTRIBUTING.md) ·
 [Changelog](CHANGELOG.md) · [Releases](RELEASE.md)
 

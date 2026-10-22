@@ -47,7 +47,7 @@ fn check_profile(profile: &ExecutionProfile) {
 }
 
 #[test]
-#[ignore = "requires gfx1151 and native timestamp support"]
+#[ignore = "requires gfx1151 or gfx906 and native timestamp support"]
 fn profile_matches_search_for_single_batch_large_k_and_exclusions() -> Result<()> {
     let device = Device::open(0)?;
     let mut db = Searcher::build(&device, 129, (0..2051).map(|i| row(i, 129)))?;
@@ -104,7 +104,7 @@ fn profile_matches_search_for_single_batch_large_k_and_exclusions() -> Result<()
 }
 
 #[test]
-#[ignore = "requires gfx1151 and native timestamp support"]
+#[ignore = "requires gfx1151 or gfx906 and native timestamp support"]
 fn profile_tracks_tiles_and_snapshot_changes_and_empty_work() -> Result<()> {
     let device = Device::open(0)?;
     let base = Corpus::build(&device, 3, (0..262_144).map(|i| row(i, 3)))?;
@@ -157,7 +157,7 @@ fn profile_tracks_tiles_and_snapshot_changes_and_empty_work() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires gfx1151 and published Loom compiler"]
+#[ignore = "requires gfx1151 or gfx906 and published Loom compiler"]
 fn detailed_reports_identify_resources_waits_and_unchanged_code() -> Result<()> {
     let device = Device::open(0)?;
     let mut db = Searcher::build(&device, 129, (0..1033).map(|i| row(i, 129)))?;

@@ -59,7 +59,7 @@ fn assert_shard_views(corpus: &Corpus) {
 }
 
 #[test]
-#[ignore = "requires gfx1151"]
+#[ignore = "requires gfx1151 or gfx906"]
 fn appended_rows_score_exactly_as_built_rows() -> Result<()> {
     let device = Device::open(0)?;
     let d = 129;
@@ -100,7 +100,7 @@ fn appended_rows_score_exactly_as_built_rows() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires gfx1151"]
+#[ignore = "requires gfx1151 or gfx906"]
 fn appends_from_one_snapshot_do_not_see_each_other() -> Result<()> {
     let device = Device::open(0)?;
     let d = 3;
@@ -121,7 +121,7 @@ fn appends_from_one_snapshot_do_not_see_each_other() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires gfx1151"]
+#[ignore = "requires gfx1151 or gfx906"]
 fn many_small_appends_keep_one_tail() -> Result<()> {
     let device = Device::open(0)?;
     let d = 64;
@@ -147,7 +147,7 @@ fn many_small_appends_keep_one_tail() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires gfx1151"]
+#[ignore = "requires gfx1151 or gfx906"]
 fn updates_change_only_their_rows_and_leave_old_snapshots() -> Result<()> {
     let device = Device::open(0)?;
     let d = 3;
@@ -204,7 +204,7 @@ fn updates_change_only_their_rows_and_leave_old_snapshots() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires gfx1151"]
+#[ignore = "requires gfx1151 or gfx906"]
 fn updates_and_appends_compose_at_the_tail() -> Result<()> {
     let device = Device::open(0)?;
     let d = 17;
@@ -233,7 +233,7 @@ fn updates_and_appends_compose_at_the_tail() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires gfx1151"]
+#[ignore = "requires gfx1151 or gfx906"]
 fn a_searcher_moves_between_snapshots() -> Result<()> {
     let device = Device::open(0)?;
     let d = 33;
@@ -280,7 +280,7 @@ fn a_searcher_moves_between_snapshots() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires gfx1151"]
+#[ignore = "requires gfx1151 or gfx906"]
 fn invalid_input_changes_nothing() -> Result<()> {
     let device = Device::open(0)?;
     let base = Corpus::build(&device, 3, rows(0..10, 3))?;
@@ -321,7 +321,7 @@ fn invalid_input_changes_nothing() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires gfx1151"]
+#[ignore = "requires gfx1151 or gfx906"]
 fn mutations_use_each_handles_budget() -> Result<()> {
     let device = Device::open(0)?;
     // Initialize the shared writer without a budget and leave no tile slack.
@@ -358,7 +358,7 @@ fn mutations_use_each_handles_budget() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires gfx1151"]
+#[ignore = "requires gfx1151 or gfx906"]
 fn updates_reserve_conversion_before_consuming_rows() -> Result<()> {
     use std::cell::Cell;
     let device = Device::open(0)?;

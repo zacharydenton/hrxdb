@@ -16,9 +16,14 @@ unsafe impl Send for HostBuffer where Buffer: Send {}
 impl HostBuffer {
     pub(crate) fn new(stream: &Stream, bytes: usize) -> Result<Self> {
         let bytes = bytes.max(1);
-        let buffer = stream.allocate_zeroed(bytes)?;
+        let buffer = stream.allocate_shared(bytes)?;
         let pointer = NonNull::new(buffer.device_ptr()?.cast())
             .ok_or_else(|| crate::invalid("native buffer has no host mapping"))?;
+        // SAFETY: fresh shared storage has no device users and is host-accessible.
+        unsafe {
+            std::ptr::write_bytes(pointer.as_ptr(), 0, bytes);
+            buffer.cache_control(true, 0, bytes)?;
+        }
         Ok(Self {
             buffer: Some(buffer),
             pointer,

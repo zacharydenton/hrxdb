@@ -158,7 +158,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires gfx1151"]
+    #[ignore = "requires gfx1151 or gfx906"]
     fn context_residency_keys_isolate_runtimes_and_retain_charges() -> Result<()> {
         let rows = [[0, 0x3c, 0, 0, 0, 0]];
         let memory = Corpus::build_memory(3, 1)?;
@@ -212,7 +212,7 @@ mod tests {
         Ok(())
     }
     #[test]
-    #[ignore = "requires gfx1151"]
+    #[ignore = "requires gfx1151 or gfx906"]
     fn workspace_growth_is_budgeted_and_failed_growth_preserves_search() -> Result<()> {
         let device = Device::open(0)?;
         let manager = ResidencyManager::new(120_000)?;
@@ -256,7 +256,7 @@ mod tests {
         Ok(())
     }
     #[test]
-    #[ignore = "requires gfx1151"]
+    #[ignore = "requires gfx1151 or gfx906"]
     fn resident_corpus_reserves_rolls_back_and_protects_exported_clones() -> Result<()> {
         let device = Device::open(0)?;
         let rows = [[0x00, 0x3c, 0, 0, 0, 0]];

@@ -8,7 +8,7 @@ fn shared_corpus_is_send_sync() {
 }
 
 #[test]
-#[ignore = "requires gfx1151"]
+#[ignore = "requires gfx1151 or gfx906"]
 fn wide_device_limits_reject_oversized_shapes_before_allocation() -> hrxdb::Result<()> {
     let device = Device::open(0)?;
     let stream = device.stream()?;
@@ -27,7 +27,7 @@ fn wide_device_limits_reject_oversized_shapes_before_allocation() -> hrxdb::Resu
 }
 
 #[test]
-#[ignore = "requires gfx1151"]
+#[ignore = "requires gfx1151 or gfx906"]
 fn standalone_topk_handles_batches_ties_missing_and_reuse() -> hrxdb::Result<()> {
     let device = Device::open(0)?;
     let mut stream = device.stream()?;
@@ -89,7 +89,7 @@ fn standalone_topk_handles_batches_ties_missing_and_reuse() -> hrxdb::Result<()>
 }
 
 #[test]
-#[ignore = "requires gfx1151"]
+#[ignore = "requires gfx1151 or gfx906"]
 fn shared_storage_supports_independent_workers_and_snapshots() -> hrxdb::Result<()> {
     let device = Device::open(0)?;
     let corpus = Corpus::build(&device, 3, [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])?;
@@ -130,7 +130,7 @@ fn shared_storage_supports_independent_workers_and_snapshots() -> hrxdb::Result<
 }
 
 #[test]
-#[ignore = "requires gfx1151"]
+#[ignore = "requires gfx1151 or gfx906"]
 fn resident_import_validates_without_copying_vectors() -> hrxdb::Result<()> {
     use hrxdb::ResidentShard;
     let device = Device::open(0)?;
@@ -167,7 +167,7 @@ fn resident_import_validates_without_copying_vectors() -> hrxdb::Result<()> {
 }
 
 #[test]
-#[ignore = "requires gfx1151"]
+#[ignore = "requires gfx1151 or gfx906"]
 fn device_queries_normalize_validate_and_chain() -> hrxdb::Result<()> {
     use hrxdb::DeviceQueries;
     let device = Device::open(0)?;
@@ -212,7 +212,7 @@ fn device_queries_normalize_validate_and_chain() -> hrxdb::Result<()> {
 }
 
 #[test]
-#[ignore = "requires gfx1151"]
+#[ignore = "requires gfx1151 or gfx906"]
 fn gpu_walk_updates_exclusions_without_host_roundtrips() -> hrxdb::Result<()> {
     use hrxdb::{DeviceExclusions, DeviceQueries};
     let device = Device::open(0)?;
@@ -283,7 +283,7 @@ fn gpu_walk_updates_exclusions_without_host_roundtrips() -> hrxdb::Result<()> {
 }
 
 #[test]
-#[ignore = "requires gfx1151"]
+#[ignore = "requires gfx1151 or gfx906"]
 fn topk_merges_large_matrix_tiles_and_global_ids() -> hrxdb::Result<()> {
     let device = Device::open(0)?;
     let mut stream = device.stream()?;
@@ -331,7 +331,7 @@ fn topk_merges_large_matrix_tiles_and_global_ids() -> hrxdb::Result<()> {
 }
 
 #[test]
-#[ignore = "requires gfx1151"]
+#[ignore = "requires gfx1151 or gfx906"]
 fn device_query_strides_widths_and_invalid_rows() -> hrxdb::Result<()> {
     use hrxdb::DeviceQueries;
     let device = Device::open(0)?;
@@ -459,7 +459,7 @@ fn device_query_strides_widths_and_invalid_rows() -> hrxdb::Result<()> {
 }
 
 #[test]
-#[ignore = "requires gfx1151"]
+#[ignore = "requires gfx1151 or gfx906"]
 fn resident_import_rejects_invalid_data_and_preserves_allocation() -> hrxdb::Result<()> {
     use hrxdb::ResidentShard;
     let device = Device::open(0)?;
@@ -521,7 +521,7 @@ fn resident_import_rejects_invalid_data_and_preserves_allocation() -> hrxdb::Res
 }
 
 #[test]
-#[ignore = "requires gfx1151"]
+#[ignore = "requires gfx1151 or gfx906"]
 fn empty_device_shapes_preserve_validity_and_clear_results() -> hrxdb::Result<()> {
     use hrxdb::DeviceQueries;
     let device = Device::open(0)?;

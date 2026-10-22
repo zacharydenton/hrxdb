@@ -743,7 +743,7 @@ mod tests {
     use super::*;
 
     #[test]
-    #[ignore = "requires gfx1151 and about 9 GiB of free memory"]
+    #[ignore = "requires gfx1151 or gfx906 and about 9 GiB of free memory"]
     fn mutation_copy_crosses_four_gib_with_offset_views() -> Result<()> {
         let mut stream = Stream::open()?;
         let bytes = (1usize << 32) + 257;
@@ -808,7 +808,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires gfx1151"]
+    #[ignore = "requires gfx1151 or gfx906"]
     fn snapshots_keep_unaligned_shards_and_custom_kernels_consistent() -> Result<()> {
         let device = Device::open(0)?;
         let d = 129;

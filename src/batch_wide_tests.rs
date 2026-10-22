@@ -7,7 +7,7 @@ fn axis(n: usize) -> [f32; 3] {
 }
 
 #[test]
-#[ignore = "requires gfx1151"]
+#[ignore = "requires gfx1151 or gfx906"]
 fn wide_workspace_growth_snapshots_and_replay() -> Result<()> {
     let device = Device::open(0)?;
     let base = Corpus::build(&device, 3, (0..131_139).map(axis))?;
@@ -125,7 +125,7 @@ fn wide_workspace_growth_snapshots_and_replay() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires gfx1151"]
+#[ignore = "requires gfx1151 or gfx906"]
 fn invalid_wide_host_queries_leave_output_and_workspace_untouched() -> Result<()> {
     let device = Device::open(0)?;
     let mut db = Searcher::build(&device, 3, (0..17).map(axis))?;
@@ -148,7 +148,7 @@ fn invalid_wide_host_queries_leave_output_and_workspace_untouched() -> Result<()
 }
 
 #[test]
-#[ignore = "requires gfx1151"]
+#[ignore = "requires gfx1151 or gfx906"]
 fn packed_queries_match_narrow_batches_with_padding_and_replay() -> Result<()> {
     // Neither axis aligns with a scan tile. Narrow scans perform their own
     // FP32-to-FP16 conversion, independently checking the packed wide path.

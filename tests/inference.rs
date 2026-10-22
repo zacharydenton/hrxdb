@@ -6,7 +6,7 @@ use hrx::{
 };
 
 #[test]
-#[ignore = "requires gfx1151"]
+#[ignore = "requires gfx1151 or gfx906"]
 fn resident_queries_retain_slots_and_match_search() -> hrxdb::Result<()> {
     let context = ModelContext::new(RuntimeOptions::default())?;
     let corpus = hrxdb::Corpus::build_in(&context, 3, [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]])?;
@@ -51,7 +51,7 @@ fn resident_queries_retain_slots_and_match_search() -> hrxdb::Result<()> {
 }
 
 #[test]
-#[ignore = "requires gfx1151"]
+#[ignore = "requires gfx1151 or gfx906"]
 fn context_fp16_storage_and_tensors_share_the_budget() -> hrxdb::Result<()> {
     let memory = hrxdb::Corpus::build_memory(3, 1)?;
     let manager = hrx::residency::ResidencyManager::new(memory.peak_bytes)?;
@@ -88,7 +88,7 @@ fn context_fp16_storage_and_tensors_share_the_budget() -> hrxdb::Result<()> {
 }
 
 #[test]
-#[ignore = "requires gfx1151"]
+#[ignore = "requires gfx1151 or gfx906"]
 fn prepared_wide_batches_reuse_slots_and_report_invalid_tail_queries() -> hrxdb::Result<()> {
     let context = ModelContext::new(RuntimeOptions::default())?;
     let axis = |n: usize| {

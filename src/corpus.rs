@@ -309,14 +309,16 @@ mod tests {
     use half::f16;
 
     #[test]
-    #[ignore = "requires gfx1151"]
+    #[ignore = "requires gfx1151 or gfx906"]
     fn custom_streams_survive_device_drop_and_index_move() -> Result<()> {
         for direct_fp16 in [false, true] {
             let (mut index, expected_device) = {
                 // Exercise a non-default device when a second supported GPU is
                 // available; always check native identity, not just its target.
                 let device = match Device::open(1) {
-                    Ok(device) if device.target().as_str() == "gfx1151" => device,
+                    Ok(device) if matches!(device.target().as_str(), "gfx1151" | "gfx906") => {
+                        device
+                    }
                     _ => Device::open(0)?,
                 };
                 let index = if direct_fp16 {
@@ -369,7 +371,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires gfx1151"]
+    #[ignore = "requires gfx1151 or gfx906"]
     fn custom_kernel_reads_shards_and_merges_album_scores() -> Result<()> {
         let device = Device::open(0)?;
         for d in [3usize, 129, 769] {
@@ -488,7 +490,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires gfx1151"]
+    #[ignore = "requires gfx1151 or gfx906"]
     fn full_tiles_mask_slack_and_keep_the_last_real_row() -> Result<()> {
         let device = Device::open(0)?;
         // Include both reported tail sizes, exact tiles, and a one-row tail.
@@ -555,7 +557,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires gfx1151"]
+    #[ignore = "requires gfx1151 or gfx906"]
     fn empty_corpus_exposes_no_shards() -> Result<()> {
         let device = Device::open(0)?;
         let index = Searcher::build(&device, 3, std::iter::empty::<[f32; 3]>())?;

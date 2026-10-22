@@ -41,3 +41,20 @@ pub fn select_spec(first: bool) -> Specialization {
     spec.set_report(hrx::loom::ReportMode::Summary);
     spec
 }
+
+/// Render architecture-specific schedules before compilation and reporting.
+pub fn for_target<'a>(source: &'a str, target: &hrx::Target) -> std::borrow::Cow<'a, str> {
+    if target.as_str() != "gfx906" {
+        return std::borrow::Cow::Borrowed(source);
+    }
+    if source == SCAN {
+        return std::borrow::Cow::Borrowed(include_str!("../kernels/scan_gfx906.loom"));
+    }
+    if source == BATCH_SCAN {
+        return std::borrow::Cow::Borrowed(include_str!("../kernels/batch_scan_gfx906.loom"));
+    }
+    std::borrow::Cow::Owned(source.replace(
+        "amdgpu.target<gfx1151> @target {subgroup_size = 32}",
+        "amdgpu.target<gfx906> @target {subgroup_size = 64}",
+    ))
+}

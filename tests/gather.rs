@@ -3,7 +3,7 @@ use half::f16;
 use hrxdb::{Corpus, Device, DeviceNeighbors, DeviceQueries, MAX_BATCH, MAX_K, ResidentShard};
 
 #[test]
-#[ignore = "requires gfx1151"]
+#[ignore = "requires gfx1151 or gfx906"]
 fn gather_preserves_order_values_and_output_bounds() -> hrxdb::Result<()> {
     let device = Device::open(0)?;
     for dimensions in [1usize, 3, 127, 128, 129, 384, 769, 16_384] {
@@ -68,7 +68,7 @@ fn gather_preserves_order_values_and_output_bounds() -> hrxdb::Result<()> {
 }
 
 #[test]
-#[ignore = "requires gfx1151"]
+#[ignore = "requires gfx1151 or gfx906"]
 fn gather_routes_unaligned_shards_and_reports_capacity_extents() -> hrxdb::Result<()> {
     let device = Device::open(0)?;
     let mut stream = device.stream()?;
@@ -114,7 +114,7 @@ fn gather_routes_unaligned_shards_and_reports_capacity_extents() -> hrxdb::Resul
 }
 
 #[test]
-#[ignore = "requires gfx1151"]
+#[ignore = "requires gfx1151 or gfx906"]
 fn gather_validates_before_writing_and_handles_empty_requests() -> hrxdb::Result<()> {
     let device = Device::open(0)?;
     let corpus = Corpus::build(&device, 3, [[1.0, 0.0, 0.0]])?;
@@ -171,7 +171,7 @@ fn gather_validates_before_writing_and_handles_empty_requests() -> hrxdb::Result
 }
 
 #[test]
-#[ignore = "requires gfx1151"]
+#[ignore = "requires gfx1151 or gfx906"]
 fn gather_composes_with_device_queries_and_reuses_ordered_scratch() -> hrxdb::Result<()> {
     let device = Device::open(0)?;
     let corpus = Corpus::build(
@@ -219,7 +219,7 @@ fn gather_composes_with_device_queries_and_reuses_ordered_scratch() -> hrxdb::Re
 }
 
 #[test]
-#[ignore = "requires gfx1151"]
+#[ignore = "requires gfx1151 or gfx906"]
 fn cloned_corpora_gather_on_independent_threads() -> hrxdb::Result<()> {
     let device = Device::open(0)?;
     let corpus = Corpus::build(&device, 1, [[1.0], [-1.0]])?;

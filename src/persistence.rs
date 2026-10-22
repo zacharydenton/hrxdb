@@ -137,8 +137,8 @@ impl Corpus {
         let mut file = File::open(path).map_err(io)?;
         let header = Header::read(&mut file)?;
         let device = Device::open(context.runtime().gpu()?.index())?;
-        if device.target().as_str() != "gfx1151" {
-            return Err(invalid("hrxdb currently targets gfx1151"));
+        if !matches!(device.target().as_str(), "gfx1151" | "gfx906") {
+            return Err(invalid("hrxdb supports gfx1151 and gfx906"));
         }
         let budget = context.runtime().memory_budget();
         // Keep destination allocations alive until the stream drains, including

@@ -2,7 +2,9 @@
 
 hrxdb is an embedded GPU-powered vector database for unified-memory systems,
 built on HRX and Loom.
-The current execution target is AMD Strix Halo (`gfx1151`) on Linux x86_64.
+Execution targets are AMD Strix Halo (`gfx1151`) and Vega 20 (`gfx906`) on Linux
+x86_64. This checkout pins an upstream HRX commit for VRAM placement; publishing
+requires a released HRX version containing those changes.
 Start with the [README](README.md) and [API and execution guide](docs/guide.md).
 
 ## Build and check

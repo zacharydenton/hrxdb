@@ -4,7 +4,7 @@ use super::*;
 /// cosine benchmarks. Compare raw bits with its predecessor and IDs with a CPU
 /// oracle; signed zeros compare numerically equal for the documented tie rule.
 #[test]
-#[ignore = "requires gfx1151"]
+#[ignore = "requires gfx1151 or gfx906"]
 fn selection_matches_predecessor_for_special_values_and_tails() -> Result<()> {
     let device = Device::open(0)?;
     let mut stream = device.stream()?;

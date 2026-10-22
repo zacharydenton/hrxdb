@@ -5,7 +5,7 @@ use hrx::{Constants, Graph, GraphExec, Kernel, Node, Result, Stream, View};
 pub(crate) enum Commands<'a> {
     Immediate(&'a Stream),
     Recorded {
-        graph: Graph<'a>,
+        graph: Box<Graph<'a>>,
         last: Option<Node>,
         profile: Option<Vec<CommandProfile>>,
     },
@@ -16,14 +16,14 @@ impl<'a> Commands<'a> {
     }
     pub fn record(stream: &'a Stream) -> Result<Self> {
         Ok(Self::Recorded {
-            graph: stream.graph()?,
+            graph: Box::new(stream.graph()?),
             last: None,
             profile: None,
         })
     }
     pub fn profile(stream: &'a Stream) -> Result<Self> {
         Ok(Self::Recorded {
-            graph: stream.graph()?,
+            graph: Box::new(stream.graph()?),
             last: None,
             profile: Some(Vec::new()),
         })
@@ -93,7 +93,7 @@ impl<'a> Commands<'a> {
     }
     pub fn finish(self) -> Result<GraphExec> {
         match self {
-            Self::Recorded { graph, .. } => graph.finish(),
+            Self::Recorded { graph, .. } => (*graph).finish(),
             Self::Immediate(_) => unreachable!("only recorded commands are finished"),
         }
     }
@@ -105,7 +105,7 @@ impl<'a> Commands<'a> {
                 ..
             } => {
                 let labels = rows.iter().map(|r| r.label.clone()).collect::<Vec<_>>();
-                Ok((graph.finish_profiled(&labels)?, rows))
+                Ok(((*graph).finish_profiled(&labels)?, rows))
             }
             _ => unreachable!("only profiling recordings are finished with markers"),
         }

@@ -284,6 +284,11 @@ valid query. A one-query batch uses the single-query scan.
 `search_batch_into` and `search_batch_excluding_into` accept a reusable
 `Vec<Vec<Neighbor>>`, retaining capacities of rows that survive a batch resize.
 
+On gfx906, the [SIMT batch kernel](../kernels/batch_scan_gfx906.loom) uses
+four wave64s per 64-row by 64-query tile, without matrix instructions. It
+preserves the batch layouts and query narrowing below; its performance is
+not yet tuned. The following WMMA schedule applies to gfx1151.
+
 The [matrix kernel](../kernels/batch_scan.loom) stages 64 corpus rows and up to
 64 queries per workgroup in shared memory, then uses 16×16×16 FP16 matrix
 operations with FP32 accumulation. Widths 128 and 256 pack normalized queries
@@ -623,7 +628,13 @@ vector/view types, template providers, and explicit loop unrolling. Rust embeds
 the authored source and supplies specialization values; it generates no kernel
 source strings. Cosine and checksum providers share the same memory schedule.
 
-The tuned default uses 128 threads, wave32, two rows per wave, and four adjacent
+The gfx906 single-query scan divides each wave64 into two independent
+32-lane row groups and reduces within each group. This preserves the same
+128-component padding and scan configurations. Host query/result buffers use
+explicitly shared allocations; corpus and workspace buffers live in VRAM.
+For a corpus larger than VRAM, use [disk-backed IVF search](storage.md#disk-backed-ivf-search).
+
+The tuned gfx1151 default uses 128 threads, wave32, two rows per wave, and four adjacent
 FP16 components per lane per load. At dimension 384 each lane reads 12 components
 of each row, reuses query values, accumulates in FP32, and reduces within its
 wave. Corpus values go directly into registers, with no LDS staging. Loom's

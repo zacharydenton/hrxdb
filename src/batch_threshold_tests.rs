@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-#[ignore = "requires gfx1151"]
+#[ignore = "requires gfx1151 or gfx906"]
 fn threshold_capacity_boundaries_overflow_and_replay_match_cpu() -> Result<()> {
     let device = Device::open(0)?;
     // At/below/above capacity, a partial reduction block, and a full tile that
@@ -105,7 +105,7 @@ fn threshold_capacity_boundaries_overflow_and_replay_match_cpu() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires gfx1151"]
+#[ignore = "requires gfx1151 or gfx906"]
 fn overflow_preserves_varied_scores_across_reduction_blocks() -> Result<()> {
     let device = Device::open(0)?;
     let tile = 8192;

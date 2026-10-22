@@ -1,7 +1,8 @@
-//! A GPU-powered vector database for unified-memory systems, built on HRX and Loom.
+//! A GPU-powered resident and disk-backed vector database, built on HRX and Loom.
 //!
 //! HRX manages GPU buffers, streams, and execution; Loom kernels provide
-//! exhaustive cosine search and composable GPU scoring on AMD Strix Halo.
+//! exhaustive cosine search and composable GPU scoring on gfx1151 and gfx906.
+//! [`DiskIndex`] adds disk-backed IVF search with a bounded GPU working set.
 //! The Rust API exposes FP16 corpus storage and FP32 scores.
 //!
 //! A [`Corpus`] is an immutable snapshot of GPU storage. [`Corpus::append`] and
@@ -11,7 +12,7 @@
 //! [`TopK`] selects from application-defined GPU scores. Scores describe the
 //! quantized corpus, not the original FP32 rows.
 //!
-//! Execution requires Linux x86_64, a gfx1151 AMD GPU, and the native runtime
+//! Execution requires Linux x86_64, a gfx1151 or gfx906 AMD GPU, and the native runtime
 //! prerequisites in the [hrx-rs documentation](https://docs.rs/hrx-rs/0.12.0/hrx/).
 //! Building and generating documentation do not initialize GPU hardware.
 //!
@@ -35,8 +36,9 @@
 //!
 //! IDs are insertion positions, not application IDs: appends take the next
 //! positions and updates replace rows in place of their positions. The index does
-//! not persist vectors, map external IDs, delete rows, or support metadata
-//! filters or approximate search. Query-time exclusions use insertion IDs.
+//! not map external IDs, delete rows, or support metadata filters. Native
+//! snapshots persist resident corpora; [`DiskIndex`] supports approximate search.
+//! Query-time exclusions use insertion IDs.
 //! [`Searcher::corpus`] provides borrowed storage bindings for application-owned
 //! GPU kernels, side arrays, and reductions; see [`Corpus`] for the contract.
 mod batch;
@@ -46,8 +48,10 @@ pub use profiling::{CommandProfile, ExecutionProfile, ProfiledSearch, StageProfi
 mod corpus;
 mod host;
 use commands::Commands;
+mod disk;
 mod kernels;
 mod persistence;
+pub use disk::{DiskBuildOptions, DiskIndex, DiskSearchOptions, DiskSearchStats, DiskSearcher};
 mod storage;
 pub use storage::ResidentShard;
 mod device;
@@ -99,7 +103,8 @@ const CHUNK_BYTES: usize = 4 * 1024 * 1024;
 pub struct ScanConfig {
     /// Threads per workgroup: 128 or 256.
     pub threads: usize,
-    /// Independent rows per wave: 1, 2, 4, or 8.
+    /// Independent rows per 32-lane group: 1, 2, 4, or 8.
+    /// gfx906 runs two such groups per wave64.
     pub rows_per_wave: usize,
     /// Adjacent FP16 components per lane per load: 2 or 4.
     pub load_width: usize,
@@ -404,8 +409,20 @@ fn compile(
     compiler: &hrx::loom::Compiler,
     stream: &Stream,
     source: &str,
-    spec: hrx::loom::Specialization,
+    mut spec: hrx::loom::Specialization,
 ) -> Result<(Kernel, Compilation)> {
+    let source = kernels::for_target(source, stream.target());
+    if spec.symbol() == "select" {
+        spec.set_config(
+            "db.select.waves",
+            if stream.target().as_str() == "gfx906" {
+                "4"
+            } else {
+                "8"
+            },
+        );
+    }
+    let source = source.as_ref();
     let artifact = compiler.module(source).compile(&spec)?;
     let report = compilation(compiler, source, &spec, &artifact)?;
     // SAFETY: source is authored in this crate and specialized for this device.
@@ -1431,7 +1448,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires gfx1151"]
+    #[ignore = "requires gfx1151 or gfx906"]
     fn prepared_search_replays_changed_queries_masks_and_capacity() -> Result<()> {
         let device = Device::open(0)?;
         let rows: Vec<[f32; 3]> = (0..2057)
@@ -1460,9 +1477,10 @@ mod tests {
                         reference.dispatch_scan(false)?;
                         let mut expected = Vec::new();
                         let mut bytes = vec![0; rows.len() * 4];
-                        reference
-                            .stream
-                            .read_blocking(reference.scores.binding(), &mut bytes)?;
+                        reference.stream.read_blocking(
+                            reference.scores.try_slice(0, bytes.len())?,
+                            &mut bytes,
+                        )?;
                         for (id, bytes) in bytes.as_chunks::<4>().0.iter().enumerate() {
                             if !excluded.contains(&(id as u32)) {
                                 expected.push(Neighbor {
@@ -1484,7 +1502,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires gfx1151"]
+    #[ignore = "requires gfx1151 or gfx906"]
     fn every_k_matches_exact_scores_with_masked_and_padded_tails() -> Result<()> {
         let device = Device::open(0)?;
         let count = 2057;
@@ -1498,7 +1516,8 @@ mod tests {
             })
             .collect();
         let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
-        db.stream.upload_blocking(db.scores.binding(), &bytes)?;
+        db.stream
+            .upload_blocking(db.scores.try_slice(0, bytes.len())?, &bytes)?;
         let mut expected: Vec<_> = values
             .iter()
             .enumerate()
@@ -1524,7 +1543,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires gfx1151"]
+    #[ignore = "requires gfx1151 or gfx906"]
     fn sharded_queries_preserve_ids_scores_and_configuration() -> Result<()> {
         let device = Device::open(0)?;
         let rows: Vec<_> = (0..4099)
@@ -1587,7 +1606,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires gfx1151"]
+    #[ignore = "requires gfx1151 or gfx906"]
     fn selection_matches_exact_scores_across_three_levels() -> Result<()> {
         let device = Device::open(0)?;
         let count = 65_537;
@@ -1603,7 +1622,8 @@ mod tests {
             })
             .collect();
         let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
-        db.stream.upload_blocking(db.scores.binding(), &bytes)?;
+        db.stream
+            .upload_blocking(db.scores.try_slice(0, bytes.len())?, &bytes)?;
         let mut expected: Vec<_> = values.iter().enumerate().collect();
         expected.sort_by(|a, b| b.1.partial_cmp(a.1).unwrap().then(a.0.cmp(&b.0)));
         for k in (1..=32).chain([33, 63, 64, 65, 127, 255, 511, 1000, 1023, 1024]) {

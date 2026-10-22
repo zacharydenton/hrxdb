@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Add gfx906 wave64 scan/selection, SIMT batch scoring and shared host staging.
+- Pin HRX with discrete VRAM allocation and transfer support; migrate Loom facts
+  to the current `multiple_of` spelling.
+- Add disk-backed IVF construction and bounded GPU search, preserving insertion
+  IDs, deterministic ties and exclusions. Probe every list for exhaustive search.
+- Add disk format validation, CPU construction checks and Radeon VII coverage.
+
 ## Unreleased — cached native GPU memory, prepared search, live snapshots
 
 - Use HRX 0.12.0 and cache the compiler's launch geometry for each scan variant.

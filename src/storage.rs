@@ -113,8 +113,8 @@ impl Corpus {
         I: IntoIterator<Item = R>,
         I::IntoIter: ExactSizeIterator,
     {
-        if device.target().as_str() != "gfx1151" {
-            return Err(invalid("hrxdb currently targets gfx1151"));
+        if !matches!(device.target().as_str(), "gfx1151" | "gfx906") {
+            return Err(invalid("hrxdb supports gfx1151 and gfx906"));
         }
         let mut rows = rows.into_iter();
         let count = rows.len();
@@ -217,8 +217,8 @@ impl Corpus {
         resident: Vec<ResidentShard>,
     ) -> Result<Self> {
         let (padded, _) = layout(dimensions, 0)?;
-        if device.target().as_str() != "gfx1151" {
-            return Err(invalid("hrxdb currently targets gfx1151"));
+        if !matches!(device.target().as_str(), "gfx1151" | "gfx906") {
+            return Err(invalid("hrxdb supports gfx1151 and gfx906"));
         }
         let check = device.stream()?;
         if check.device_id() != stream.device_id() {

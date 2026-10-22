@@ -1,9 +1,10 @@
 // Each group owns 1024 candidates. Each wave selects a score/ID pair, then
-// eight-lane clusters combine the eight wave winners. Scores and IDs are
+// a second reduction combines the four or eight wave winners. Scores and IDs are
 // invalidated together; equal scores always prefer the lower insertion ID.
 amdgpu.target<gfx1151> @target {subgroup_size = 32}
 config.decl @db.select.limit : %value: index where [range(%value, 1, 1073741824)]
 config.decl @db.batch : %value: index where [range(%value, 1, 256)]
+config.decl @db.select.waves : %value: index where [range(%value, 4, 8)]
 config.decl @db.select.first : %value: index where [range(%value, 0, 1)]
 template.decl @db.candidate_id(%first: index, %ids: buffer, %count: index, %at: index, %input_offset: offset, %row_base: index) -> (i32)
 template.def<@db.candidate_id> @db.row_id(%first: index, %ids: buffer, %count: index, %at: index, %input_offset: offset, %row_base: index) -> (i32) where [eq(%first, 1)] {
@@ -90,7 +91,7 @@ kernel.def target(@target) export("select") @select(%count_arg: i32) {
     scf.yield %next_s, %next_i : vector<4xf32>, vector<4xi32>
   }
   %lane0 = kernel.subgroup.lane.id : index
-  %lane = index.assume %lane0 [range(%lane0, 0, 31)] : index
+  %lane = index.assume %lane0 [range(%lane0, 0, 63)] : index
   %wave0 = kernel.subgroup.id : index
   %wave = index.assume %wave0 [range(%wave0, 0, 7)] : index
   %wave_leader = index.cmp eq, %lane, %i0 : index
@@ -111,7 +112,7 @@ kernel.def target(@target) export("select") @select(%count_arg: i32) {
     %local_id = vector.reduce<minui> %candidates, %sentinel : vector<4xi32>, i32
     %wave_id = kernel.subgroup.reduce<minui> %local_id : i32
     %i2 = index.constant 2 : index
-    %i8 = index.constant 8 : index
+    %i8 = config.get @db.select.waves : index
     %parity = index.rem %rank, %i2 : index
     %scratch_base = index.mul %parity, %i8 : index
     %scratch_at = index.add %scratch_base, %wave : index
@@ -120,16 +121,16 @@ kernel.def target(@target) export("select") @select(%count_arg: i32) {
       view.store %wave_id, %wi[%scratch_at] : i32, view<16xi32>
     }
     kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
-    // Every eight-lane cluster reads the same eight pairs, so all threads
-    // recover the same winner without another workgroup-wide reduction.
+    // Each subgroup reads all workgroup winners repeatedly, so all threads
+    // recover the same winner with a subgroup reduction.
     %read_wave = index.rem %lane, %i8 : index
     %read_at = index.add %scratch_base, %read_wave : index
     %peer_score = view.load %ws[%read_at] : view<16xf32> -> f32
     %peer_id = view.load %wi[%read_at] : view<16xi32> -> i32
-    %best = kernel.subgroup.reduce<maxnumf> %peer_score {cluster_size = 8} : f32
+    %best = kernel.subgroup.reduce<maxnumf> %peer_score : f32
     %tied = scalar.cmpf oeq, %peer_score, %best : f32
     %tied_id = scf.select %tied, %peer_id, %sentinel : i32
-    %best_id = kernel.subgroup.reduce<minui> %tied_id {cluster_size = 8} : i32
+    %best_id = kernel.subgroup.reduce<minui> %tied_id : i32
     scf.if %leader {
       %out0 = index.add %outbase, %rank : index
       %out = index.assume %out0 [range(%out0, 0, 33554431), lt(%out0, %out_count)] : index

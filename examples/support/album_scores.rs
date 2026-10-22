@@ -83,9 +83,11 @@ pub fn score_by_album(
         ] {
             spec.set_config(key, value.to_string());
         }
-        let artifact = compiler
-            .module(include_str!("../album_scores.loom"))
-            .compile(&spec)?;
+        let source = include_str!("../album_scores.loom").replace(
+            "amdgpu.target<gfx1151> @target {subgroup_size = 32}",
+            &stream.target().loom_record("target"),
+        );
+        let artifact = compiler.module(&source).compile(&spec)?;
         // SAFETY: trusted example source, specialized for this device.
         let kernel = unsafe { stream.load_artifact(&artifact)? };
         // SAFETY: all bindings have the specialized capacity/query/album extents.
