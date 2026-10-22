@@ -1,5 +1,68 @@
 # Measured results
 
+## gfx906 bounded GPU block cache
+
+The optional GPU block cache retains immutable vectors/norms and original ID
+maps, with GPU bytes charged inside the disk worker's managed ceiling. Hits
+avoid posting-file reads and host vector uploads, using GPU-local copies into
+the fixed scoring workspace. Cache limits count full block allocations, including
+tail slack. LRU eviction protects hits already planned by the current query;
+admission reserves upload-staging headroom and falls back to streaming under
+budget pressure. The default cache limit is zero.
+
+Local Radeon VII (16 GiB), 2026-10-22, the same HRX revision, Rust version and
+NVMe as the read-ahead record below. Three arms use this build: blocking reads,
+read-ahead, and read-ahead with a GPU cache. Each uses 8,192-row blocks and top-10.
+Fifteen query samples rotate the first arm; GPU work is serial in the harness.
+Every query/probe/arm is warmed before timing. Build, compilation and initial
+cache warmup are excluded; timed misses include admission and eviction work. These are warm OS/GPU cache measurements on generated
+clustered vectors, with variable tails; raw samples, p95 and allocation/I/O
+counts are retained in [the 131K × 768 record](gfx906-disk-cache-131k-768.json)
+and [the 1M × 384 hot-cluster record](gfx906-disk-cache-hot-1m-384.json).
+
+| Workload / cache limit | Probed lists / 16 | Blocking median | Read-ahead median | GPU-cache median |
+|---|---:|---:|---:|---:|
+| 131,072 × 768 / 512 MiB | 1 | 7.568 ms | 7.956 ms | 1.283 ms |
+| 131,072 × 768 / 512 MiB | 4 | 30.734 ms | 26.600 ms | 5.118 ms |
+| 131,072 × 768 / 512 MiB | 16 | 126.030 ms | 110.576 ms | 16.036 ms |
+| 1,048,576 × 384 / 256 MiB | 1 | 24.954 ms | 20.862 ms | 3.949 ms |
+| 1,048,576 × 384 / 256 MiB | 4 | 113.032 ms | 106.249 ms | 77.205 ms |
+| 1,048,576 × 384 / 256 MiB | 16 | 432.889 ms | 394.840 ms | 312.454 ms |
+
+In the first workload, the complete posting set fits the GPU cache. The warmed
+cache arm reads/uploads zero vector/norm payload at every probe count. After
+exhaustive warmup it retains 214,466,560 cache bytes and 239,874,048 total managed
+bytes, compared with 25,407,488 managed bytes in each uncached arm.
+
+The hot-cluster workload has an 813.7 MB posting payload, larger than its
+256 MiB cache limit. Queries have different generated vectors but share one
+cluster. At nprobe=1 the hot list occupies 50,593,792 cache bytes; queries hit
+all eight blocks and read/upload zero vector/norm payload. Broader probes still
+stream misses: at nprobe=4 the cache arm averages 18.33 hits, 15.60 misses and
+97.7 MB read per query, versus 213.8 MB in the uncached arms. At nprobe=16 it
+hits 42 of 130 blocks and reads 553.1 MB instead of 813.7 MB. Cache occupancy
+stays within the limit at 265,617,408 bytes, with 278,440,448 total managed bytes.
+CPU ID maps, driver/compiler allocations, native internal staging and the OS
+page cache are outside these managed counts.
+
+Recall@10 is 1.0 on these synthetic workloads relative to an exhaustive stored
+FP16 reference. This does not establish recall on production embeddings or
+cold-disk latency. Cold-start cache-filling latency is not measured separately here. The generated fixtures were removed after recording results.
+
+CPU tests cover LRU pinning, mixed cached/file reader messages and cancellation.
+Radeon VII tests compare cache hits with streaming/resident results at 129, 384
+and 768 dimensions, changed queries, k up to 1,024 and exclusions; assert zero
+reads/uploads on complete hits; and cover eviction, explicit clearing, tight
+ceilings and short-list-to-full-block staging growth. Fixed scoring bindings
+also retain command graphs when the block's logical shape stays unchanged.
+
+Reproduce with new destination filenames:
+
+```sh
+HRX_OFFLINE=1 cargo run --locked --release --example disk_bench -- NEW_NVME_PATH 131072 768 15 512
+HRX_OFFLINE=1 cargo run --locked --release --example disk_bench -- ANOTHER_NVME_PATH 1048576 384 15 256 0
+```
+
 ## gfx906 disk read-ahead and larger-than-VRAM qualification
 
 Local Radeon VII (16 GiB, gfx906), 2026-10-22, Rust

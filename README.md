@@ -24,7 +24,8 @@ speedup comparison. [Results and methodology](results/README.md).
 - Up to 256 queries per batch and top-k up to 1,024.
 - Append and update snapshots while existing readers keep their original rows.
 - Shared corpus handles, independent search workspaces and native snapshot files.
-- Disk-backed IVF indexes with bounded GPU blocks, exhaustive or approximate search.
+- Disk-backed IVF indexes with bounded GPU blocks, optional GPU caching, and
+  exhaustive or approximate search.
 - Device queries, row gathering and custom scoring followed by GPU top-k.
 
 Resident search and exhaustive disk search are exact over the stored

@@ -49,6 +49,7 @@ fn main() -> hrxdb::Result<()> {
             block_rows: 16_384,
             memory_budget: 128 * 1024 * 1024,
             prefetch: true,
+            cache_bytes: 0,
         },
     )?;
     let mut searches = Vec::new();

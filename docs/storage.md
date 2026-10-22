@@ -152,14 +152,63 @@ uploaded and scored. Two reusable host read buffers bound read-ahead memory,
 with no extra GPU corpus allocation. Single-block queries bypass the reader
 thread. Set `prefetch: false` to use blocking positional reads. Reader cancellation
 and I/O failures release the thread before returning an error. `stats()` reports
-visited lists, rows, payload bytes and blocks for the last successful query. Bytes count
-logical file reads even when the OS serves them from its page cache.
+visited lists, rows and scored blocks for the last successful query. `bytes`
+counts posting payload read from the file, including OS page-cache reads;
+`cache_hits` and `cache_misses` distinguish GPU cache reuse from file reads.
+`uploaded_bytes` counts host-to-GPU vector/norm uploads, excluding GPU-local
+cache copies, query/result traffic and IDs. `cache_evictions` counts evicted
+blocks during that query.
 
 GPU transfers and scoring remain sequential on one stream. This implementation
-does not add an application-level cache, double-buffered GPU storage, disk
-mutation, compression or product quantization. Existing resident snapshot/mutation
+does not add double-buffered GPU scoring, disk mutation, compression or product
+quantization. Existing resident snapshot/mutation
 APIs remain available independently. Benchmark end-to-end disk latency and recall;
 resident Strix Halo timings do not predict this path's performance.
+
+
+### Cache frequently used GPU blocks
+
+`cache_bytes` opts into an immutable, per-worker GPU block cache. Zero (the
+default) disables it. Cached blocks count within `memory_budget`. The total managed ceiling covers
+cache entries, the streaming workspace and staging.
+For example, a worker on a 16 GiB device can use an 8 GiB cache within a 10 GiB
+managed ceiling:
+
+```rust,no_run
+# use hrxdb::{DiskIndex, DiskSearchOptions, Device};
+# fn example(index: DiskIndex, device: &Device) -> hrxdb::Result<()> {
+let mut worker = index.searcher(device, DiskSearchOptions {
+    cache_bytes: 8 * 1024 * 1024 * 1024,
+    memory_budget: 10 * 1024 * 1024 * 1024,
+    ..Default::default()
+})?;
+println!("cached GPU bytes: {}", worker.cached_bytes());
+worker.clear_cache()?;
+# Ok(())
+# }
+```
+
+Each cache slot holds a full padded `block_rows` allocation of vectors and
+norms, including unused tail rows. `cached_bytes()` reports those GPU bytes;
+original insertion-ID maps and LRU metadata live in CPU memory. Admission leaves
+one extra block of managed headroom for upload-staging growth. LRU eviction
+releases unneeded blocks; hits already planned by a query remain protected until
+consumed. If cache capacity or the shared ceiling cannot admit a block, the
+query uses its streaming workspace. An entry becomes reusable only after its
+upload/copy and scoring have completed successfully.
+
+Hits skip posting-file reads and host vector uploads, copying the immutable
+GPU block into the existing scoring workspace with GPU-local copies. Query
+exclusions are rebuilt from original insertion IDs on every hit. Cache entries
+do not store scores, query results or exclusion state. Existing kernel bindings
+and command graphs can be reused for blocks of identical shape.
+
+`clear_cache()` drains pending work and releases cached blocks and their host ID
+maps, keeping the streaming workspace and read buffers. Caches and managed
+ceilings are private to each worker; account for all workers sharing a GPU.
+Index files must remain immutable for the lifetime of any worker or cache.
+
+### Examples and measurements
 
 Run the example with a new destination filename:
 
@@ -183,3 +232,16 @@ matches, global ties and every row while limiting managed memory to 128 MiB:
 ```sh
 cargo run --locked --release --example disk_stress -- /path/on/ssd/new-stress.ivf
 ```
+
+Add a third, warmed GPU-cache arm by supplying cache MiB after the sample count.
+An optional final cluster ID (0–15) makes all generated queries target one
+synthetic cluster, so the hot working set can fit while the full corpus exceeds
+the cache. Results include cache hits/misses, payload reads, vector uploads and
+managed/cache allocation sizes:
+
+```sh
+cargo run --locked --release --example disk_bench -- /path/on/ssd/cache-bench.ivf 1048576 384 15 256 0
+```
+
+These are warm-cache comparisons on generated data, not cold-disk latency or
+recall guarantees for production embeddings.

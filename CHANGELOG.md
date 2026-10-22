@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Add opt-in, budgeted GPU block caching with LRU eviction, protected pending
+  hits, explicit clearing and read/upload/cache counters. Reuse scoring graphs
+  for blocks of unchanged shape and preserve per-query exclusions on cache hits.
+- Extend the disk benchmark with a warmed GPU-cache arm and skewed queries,
+  and test eviction, budget pressure, staging growth, dimensions and zero-I/O hits.
+
 - Overlap disk reads with GPU scoring using optional two-buffer host read-ahead,
   with cancellation/error coverage and unchanged GPU memory requirements.
 - Copy single-list disk indexes sequentially and decode only selected training

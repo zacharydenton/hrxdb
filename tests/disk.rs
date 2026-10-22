@@ -201,22 +201,29 @@ fn disk_search_preserves_wide_dimensions_and_budget() -> hrxdb::Result<()> {
             })
             .collect();
         let mut resident = Corpus::build(&device, dimensions, &data)?.searcher()?;
-        let index = DiskIndex::build(&path.0, dimensions, &data, options(3))?;
+        DiskIndex::build(&path.0, dimensions, &data, options(3))?;
         let budget = 8 * 1024 * 1024;
-        let mut disk = index.searcher(
-            &device,
-            DiskSearchOptions {
-                block_rows: 257,
-                memory_budget: budget,
-                ..Default::default()
-            },
-        )?;
-        for query in [&data[0], &data[123], &data[776]] {
-            let expected = resident.search(query, 33)?;
-            let actual = disk.search(query, 33, 3)?;
-            assert_eq!(actual, expected);
-            assert_eq!(disk.stats().rows, data.len());
-            assert!(disk.reserved_bytes() <= budget);
+        for cache_bytes in [0, 4 * 1024 * 1024] {
+            let mut disk = DiskIndex::open(&path.0)?.searcher(
+                &device,
+                DiskSearchOptions {
+                    block_rows: 257,
+                    memory_budget: budget,
+                    cache_bytes,
+                    ..Default::default()
+                },
+            )?;
+            for (iteration, query) in [&data[0], &data[123], &data[776]].into_iter().enumerate() {
+                let expected = resident.search(query, 33)?;
+                let actual = disk.search(query, 33, 3)?;
+                assert_eq!(actual, expected);
+                assert_eq!(disk.stats().rows, data.len());
+                assert!(disk.reserved_bytes() <= budget);
+                if cache_bytes > 0 && iteration > 0 {
+                    assert_eq!(disk.stats().cache_misses, 0);
+                    assert_eq!(disk.stats().uploaded_bytes, 0);
+                }
+            }
         }
     }
     Ok(())
@@ -235,6 +242,7 @@ fn prefetch_matches_blocking_for_probes_ties_and_exclusions() -> hrxdb::Result<(
                 block_rows: 256,
                 memory_budget: 16 * 1024 * 1024,
                 prefetch,
+                cache_bytes: 0,
             },
         )
     };
@@ -281,5 +289,179 @@ fn single_list_copy_preserves_the_partitioned_posting_payload() -> hrxdb::Result
         .collect();
     records.sort_unstable_by_key(|r| u32::from_le_bytes(r[..4].try_into().unwrap()));
     assert_eq!(a[40 + 8 + 3 * 4..], records.concat());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires gfx906 or gfx1151"]
+fn gpu_block_cache_preserves_results_and_avoids_reads_and_uploads() -> hrxdb::Result<()> {
+    let path = TestFile::new();
+    let device = Device::open(0)?;
+    let data = rows();
+    DiskIndex::build(&path.0, 3, &data, options(4))?;
+    let mut reference = Corpus::build(&device, 3, &data)?.searcher()?;
+    for prefetch in [false, true] {
+        let mut disk = DiskIndex::open(&path.0)?.searcher(
+            &device,
+            DiskSearchOptions {
+                block_rows: 256,
+                memory_budget: 16 * 1024 * 1024,
+                prefetch,
+                cache_bytes: 4 * 1024 * 1024,
+            },
+        )?;
+        let query = [1.0, 0.0, 0.0];
+        assert_eq!(disk.search(&query, 5, 4)?, reference.search(&query, 5)?);
+        assert_eq!(disk.stats().cache_hits, 0);
+        assert_eq!(disk.stats().cache_misses, disk.stats().blocks);
+        assert!(disk.cached_bytes() > 0);
+        let after_cold = disk.reserved_bytes();
+        for query in [query, [-1.0, -0.1, -0.5]] {
+            for k in [1, 33, 1024] {
+                let excluded = [0, 7, 14, 2056];
+                assert_eq!(
+                    disk.search_excluding(&query, k, 4, &excluded)?,
+                    reference.search_excluding(&query, k, &excluded)?
+                );
+                assert_eq!(disk.stats().rows, data.len());
+                assert_eq!(disk.stats().cache_hits, disk.stats().blocks);
+                assert_eq!(disk.stats().cache_misses, 0);
+                assert_eq!(disk.stats().bytes, 0);
+                assert_eq!(disk.stats().uploaded_bytes, 0);
+                assert_eq!(disk.stats().cache_evictions, 0);
+                assert_eq!(disk.reserved_bytes(), after_cold);
+            }
+        }
+        let cached = disk.cached_bytes();
+        disk.clear_cache()?;
+        assert_eq!(disk.cached_bytes(), 0);
+        assert_eq!(disk.reserved_bytes(), after_cold - cached);
+        assert_eq!(disk.search(&query, 5, 4)?, reference.search(&query, 5)?);
+        assert!(disk.stats().bytes > 0);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires gfx906 or gfx1151"]
+fn gpu_cache_eviction_and_budget_pressure_fall_back_to_streaming() -> hrxdb::Result<()> {
+    let path = TestFile::new();
+    let device = Device::open(0)?;
+    let data = rows();
+    DiskIndex::build(&path.0, 3, &data, options(4))?;
+    let mut reference = Corpus::build(&device, 3, &data)?.searcher()?;
+    let slot = 256 * (128 * 2 + 4);
+    let mut streaming = DiskIndex::open(&path.0)?.searcher(
+        &device,
+        DiskSearchOptions {
+            block_rows: 256,
+            memory_budget: 1024 * 1024,
+            prefetch: true,
+            cache_bytes: 0,
+        },
+    )?;
+    // Two slots force eviction, pins, and mixed cached/uncached reader jobs.
+    let mut disk = DiskIndex::open(&path.0)?.searcher(
+        &device,
+        DiskSearchOptions {
+            block_rows: 256,
+            memory_budget: 1024 * 1024,
+            prefetch: true,
+            cache_bytes: slot * 2,
+        },
+    )?;
+    let mut observed_hits = 0;
+    let mut observed_evictions = 0;
+    for query in [
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [-1.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+    ] {
+        for probes in [1, 4] {
+            let expected = if probes == 4 {
+                Some(reference.search(&query, 33)?)
+            } else {
+                None
+            };
+            let actual = disk.search(&query, 33, probes)?;
+            assert_eq!(actual, streaming.search(&query, 33, probes)?);
+            if let Some(expected) = expected {
+                assert_eq!(actual, expected);
+            }
+            observed_hits += disk.stats().cache_hits;
+            observed_evictions += disk.stats().cache_evictions;
+            assert!(disk.cached_bytes() <= slot * 2);
+            assert!(disk.reserved_bytes() <= 1024 * 1024);
+            assert_eq!(
+                disk.stats().cache_hits + disk.stats().cache_misses,
+                disk.stats().blocks
+            );
+        }
+    }
+    assert!(observed_hits > 0);
+    assert!(observed_evictions > 0);
+    // A cache limit larger than the total managed ceiling must not make search
+    // fail: warm staging/workspace take priority over opportunistic admission.
+    let mut constrained = DiskIndex::open(&path.0)?.searcher(
+        &device,
+        DiskSearchOptions {
+            block_rows: 256,
+            memory_budget: 160 * 1024,
+            prefetch: true,
+            cache_bytes: 16 * 1024 * 1024,
+        },
+    )?;
+    for _ in 0..2 {
+        assert_eq!(
+            constrained.search(&[1.0, 0.0, 0.0], 5, 4)?,
+            reference.search(&[1.0, 0.0, 0.0], 5)?
+        );
+        assert!(constrained.reserved_bytes() <= 160 * 1024);
+        assert_eq!(constrained.cached_bytes(), 0);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires gfx906 or gfx1151"]
+fn a_short_first_list_does_not_crowd_out_larger_uploads() -> hrxdb::Result<()> {
+    let path = TestFile::new();
+    let device = Device::open(0)?;
+    let data: Vec<_> = (0..602)
+        .map(|i| {
+            if i < 600 {
+                [1.0, 0.0, 0.0]
+            } else {
+                [0.0, 1.0, 0.0]
+            }
+        })
+        .collect();
+    DiskIndex::build(
+        &path.0,
+        3,
+        &data,
+        DiskBuildOptions {
+            lists: 2,
+            training_rows: 602,
+            iterations: 4,
+        },
+    )?;
+    let mut reference = Corpus::build(&device, 3, &data)?.searcher()?;
+    let mut disk = DiskIndex::open(&path.0)?.searcher(
+        &device,
+        DiskSearchOptions {
+            block_rows: 256,
+            memory_budget: 180 * 1024,
+            prefetch: true,
+            cache_bytes: 4 * 1024 * 1024,
+        },
+    )?;
+    for query in [[0.0, 1.0, 0.0], [1.0, 0.0, 0.0]] {
+        let actual = disk.search(&query, 2, 1)?;
+        assert_eq!(actual, reference.search(&query, 2)?);
+        assert!(disk.reserved_bytes() <= 180 * 1024);
+    }
+    assert_eq!(disk.cached_bytes(), 0);
     Ok(())
 }

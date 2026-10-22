@@ -1,5 +1,7 @@
 //! Immutable disk-backed IVF storage with bounded GPU working sets.
 use crate::*;
+mod cache;
+use cache::BlockCache;
 use std::{
     fs::{File, OpenOptions},
     io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write},
@@ -57,6 +59,11 @@ pub struct DiskSearchOptions {
     /// current block. Uses two reusable host read buffers; no extra VRAM.
     /// Enabled by default; single-block queries read inline.
     pub prefetch: bool,
+    /// Maximum GPU bytes retained for immutable blocks, charged within
+    /// `memory_budget`. Zero (the default) disables caching. Blocks occupy full
+    /// `block_rows` allocations, including tail slack. Host insertion-ID maps
+    /// and cache metadata are additional CPU memory.
+    pub cache_bytes: usize,
 }
 impl Default for DiskSearchOptions {
     fn default() -> Self {
@@ -64,6 +71,7 @@ impl Default for DiskSearchOptions {
             block_rows: 65_536,
             memory_budget: 512 * 1024 * 1024,
             prefetch: true,
+            cache_bytes: 0,
         }
     }
 }
@@ -73,12 +81,21 @@ impl Default for DiskSearchOptions {
 pub struct DiskSearchStats {
     /// Number of posting lists visited.
     pub lists: usize,
-    /// Number of stored vectors scored.
+    /// Logical rows in visited blocks, including excluded rows.
     pub rows: usize,
     /// Posting payload bytes read, excluding the in-memory directory.
     pub bytes: u64,
-    /// Number of bounded blocks uploaded and scored.
+    /// Number of bounded blocks visited, including GPU cache hits.
     pub blocks: usize,
+    /// Blocks served from the GPU cache without file reads or host uploads.
+    pub cache_hits: usize,
+    /// Blocks read from disk. OS page-cache hits still count as misses here.
+    pub cache_misses: usize,
+    /// FP16 vector and FP32 norm bytes uploaded from the host. GPU-local cache
+    /// copies and insertion IDs are excluded.
+    pub uploaded_bytes: u64,
+    /// Cached blocks evicted while serving this query.
+    pub cache_evictions: usize,
 }
 
 /// Open, immutable IVF index. Centroids and the posting directory live in RAM;
@@ -426,6 +443,7 @@ pub struct DiskSearcher {
     norms: Vec<u8>,
     ids: Vec<u32>,
     stats: DiskSearchStats,
+    cache: BlockCache<CachedBlock>,
 }
 impl DiskSearcher {
     fn new(index: DiskIndex, device: &Device, options: DiskSearchOptions) -> Result<Self> {
@@ -452,6 +470,7 @@ impl DiskSearcher {
         );
         let mut worker = Searcher::on_stream(corpus, stream, ScanConfig::default())?;
         worker.reserve_search(MAX_K)?;
+        let slot_bytes = capacity * (index.padded * 2 + 4);
         Ok(Self {
             index,
             worker,
@@ -464,6 +483,7 @@ impl DiskSearcher {
             norms: Vec::new(),
             ids: Vec::new(),
             stats: DiskSearchStats::default(),
+            cache: BlockCache::new(options.cache_bytes, slot_bytes),
         })
     }
     /// Search the closest `nprobe` lists. Probing every list is exhaustive over
@@ -520,17 +540,38 @@ impl DiskSearcher {
             .into_iter()
             .map(|(list, _)| (list, self.index.offsets[list], self.index.counts[list]))
             .collect();
-        let prefetch = self.prefetch
-            && selected
+        // Protect snapshot hits until consumed: a preceding miss must not
+        // evict a block that the reader has already planned to skip.
+        let mut pinned: std::collections::HashSet<u64> = if self.cache.bytes() == 0 {
+            Default::default()
+        } else {
+            selected
                 .iter()
-                .map(|&(_, _, count)| count.div_ceil(capacity))
-                .sum::<usize>()
-                > 1;
+                .flat_map(|&(_, offset, count)| {
+                    (0..count)
+                        .step_by(capacity)
+                        .map(move |start| offset + (start * record_bytes) as u64)
+                })
+                .filter(|&key| self.cache.contains(key))
+                .collect()
+        };
+        let cached_keys = Arc::new(pinned.clone());
+        let misses = selected
+            .iter()
+            .map(|&(_, _, count)| count.div_ceil(capacity))
+            .sum::<usize>()
+            - pinned.len();
+        let prefetch = self.prefetch && misses > 1;
         let requests = selected.into_iter().flat_map(move |(list, offset, count)| {
-            (0..count).step_by(capacity).map(move |start| ReadRequest {
-                list,
-                rows: (count - start).min(capacity),
-                offset: offset + (start * record_bytes) as u64,
+            let cached_keys = cached_keys.clone();
+            (0..count).step_by(capacity).map(move |start| {
+                let offset = offset + (start * record_bytes) as u64;
+                ReadRequest {
+                    list,
+                    rows: (count - start).min(capacity),
+                    offset,
+                    cached: cached_keys.contains(&offset),
+                }
             })
         });
         let mut buffers = std::mem::take(&mut self.read_buffers);
@@ -548,44 +589,88 @@ impl DiskSearcher {
                     previous = None;
                     current_list = Some(request.list);
                 }
-                self.vectors.clear();
-                self.norms.clear();
-                self.ids.clear();
-                let mut local_excluded = Vec::new();
-                for (local, record) in records.chunks_exact(record_bytes).enumerate() {
-                    let id = u32::from_le_bytes(record[..4].try_into().unwrap());
-                    if id as usize >= self.index.count || previous.is_some_and(|p| p >= id) {
-                        return Err(invalid("invalid or unordered disk posting ID"));
-                    }
-                    previous = Some(id);
-                    self.ids.push(id);
-                    if excluded.contains(&id) {
-                        local_excluded.push(local as u32);
-                    }
-                    self.norms.extend_from_slice(&record[4..8]);
-                    self.vectors.extend_from_slice(&record[8..]);
-                }
                 self.worker.stream.synchronize()?;
-                // Every upload covers exactly its view; private tail rows are
-                // excluded by the block corpus's logical count.
-                self.worker.stream.upload(
-                    self.storage.data.try_slice(0, self.vectors.len())?,
-                    &self.vectors,
-                )?;
-                self.worker.stream.upload(
-                    self.storage.norms.try_slice(0, self.norms.len())?,
-                    &self.norms,
-                )?;
-                let corpus = block_corpus(
-                    &self.index,
-                    self.worker.corpus.inner.device.clone(),
-                    self.worker.stream.device_id(),
-                    self.storage.clone(),
-                    rows,
-                    self.manager.budget(),
-                );
-                self.worker.set_corpus(corpus)?;
+                if request.cached {
+                    let entry = self
+                        .cache
+                        .get(request.offset)
+                        .ok_or_else(|| invalid("planned GPU cache block is missing"))?;
+                    if entry.ids.len() != rows || previous.is_some_and(|p| p >= entry.ids[0]) {
+                        return Err(invalid("invalid cached posting order"));
+                    }
+                    previous = entry.ids.last().copied();
+                    self.ids.clone_from(&entry.ids);
+                    self.worker.stream.copy(
+                        self.storage
+                            .data
+                            .try_slice(0, rows * self.index.padded * 2)?,
+                        entry
+                            .storage
+                            .data
+                            .try_slice(0, rows * self.index.padded * 2)?,
+                    )?;
+                    self.worker.stream.copy(
+                        self.storage.norms.try_slice(0, rows * 4)?,
+                        entry.storage.norms.try_slice(0, rows * 4)?,
+                    )?;
+                    stats.cache_hits += 1;
+                } else {
+                    self.vectors.clear();
+                    self.norms.clear();
+                    self.ids.clear();
+                    for record in records.chunks_exact(record_bytes) {
+                        let id = u32::from_le_bytes(record[..4].try_into().unwrap());
+                        if id as usize >= self.index.count || previous.is_some_and(|p| p >= id) {
+                            return Err(invalid("invalid or unordered disk posting ID"));
+                        }
+                        previous = Some(id);
+                        self.ids.push(id);
+                        self.norms.extend_from_slice(&record[4..8]);
+                        self.vectors.extend_from_slice(&record[8..]);
+                    }
+                    self.worker.stream.synchronize()?;
+                    // Every upload covers exactly its view; private tail rows are
+                    // excluded by the block corpus's logical count.
+                    self.worker.stream.upload(
+                        self.storage.data.try_slice(0, self.vectors.len())?,
+                        &self.vectors,
+                    )?;
+                    self.worker.stream.upload(
+                        self.storage.norms.try_slice(0, self.norms.len())?,
+                        &self.norms,
+                    )?;
+                    stats.cache_misses += 1;
+                    stats.bytes += (rows * record_bytes) as u64;
+                    stats.uploaded_bytes += (rows * (self.index.padded * 2 + 4)) as u64;
+                }
+                let local_excluded: Vec<_> = self
+                    .ids
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, id)| excluded.contains(id))
+                    .map(|(i, _)| i as u32)
+                    .collect();
+                let admission = if request.cached {
+                    None
+                } else {
+                    self.prepare_cache_entry(rows, &pinned, &mut stats)?
+                };
+                if self.worker.len() != rows {
+                    let corpus = block_corpus(
+                        &self.index,
+                        self.worker.corpus.inner.device.clone(),
+                        self.worker.stream.device_id(),
+                        self.storage.clone(),
+                        rows,
+                        self.manager.budget(),
+                    );
+                    self.worker.set_corpus(corpus)?;
+                }
                 let neighbors = self.worker.search_excluding(query, k, &local_excluded)?;
+                if let Some(entry) = admission {
+                    self.cache.insert(request.offset, entry);
+                }
+                pinned.remove(&request.offset);
                 result.extend(neighbors.into_iter().map(|n| Neighbor {
                     id: self.ids[n.id as usize],
                     similarity: n.similarity,
@@ -597,7 +682,6 @@ impl DiskSearcher {
                 });
                 result.truncate(k);
                 stats.rows += rows;
-                stats.bytes += (rows * record_bytes) as u64;
                 stats.blocks += 1;
                 Ok(())
             },
@@ -606,6 +690,63 @@ impl DiskSearcher {
         outcome?;
         self.stats = stats;
         Ok(result)
+    }
+    fn prepare_cache_entry(
+        &mut self,
+        rows: usize,
+        pinned: &std::collections::HashSet<u64>,
+        stats: &mut DiskSearchStats,
+    ) -> Result<Option<CachedBlock>> {
+        if self.cache.slot_bytes > self.cache.limit {
+            return Ok(None);
+        }
+        loop {
+            let fits = self.cache.bytes() <= self.cache.limit - self.cache.slot_bytes;
+            // Keep one block of headroom for a later, larger upload. A short
+            // first list must not let cache admission crowd out transfer staging.
+            let reservation =
+                fits.then(|| self.manager.budget().reserve(self.cache.slot_bytes * 2));
+            if matches!(reservation, Some(Ok(_))) {
+                break;
+            }
+            if self.cache.evict(pinned).is_none() {
+                return Ok(None);
+            }
+            stats.cache_evictions += 1;
+        }
+        let storage = Allocation::new(
+            &self.worker.stream,
+            self.index.padded,
+            self.capacity,
+            rows,
+            false,
+        )?;
+        self.worker.stream.copy(
+            storage.data.try_slice(0, rows * self.index.padded * 2)?,
+            self.storage
+                .data
+                .try_slice(0, rows * self.index.padded * 2)?,
+        )?;
+        self.worker.stream.copy(
+            storage.norms.try_slice(0, rows * 4)?,
+            self.storage.norms.try_slice(0, rows * 4)?,
+        )?;
+        Ok(Some(CachedBlock {
+            storage,
+            ids: self.ids.clone(),
+        }))
+    }
+    /// GPU buffer bytes retained in this worker's block cache, including slack.
+    /// These bytes are already included in [`Self::reserved_bytes`].
+    pub fn cached_bytes(&self) -> usize {
+        self.cache.bytes()
+    }
+    /// Drain device work and release cached blocks and their host ID maps.
+    /// Keeps the streaming workspace and reusable host read buffers.
+    pub fn clear_cache(&mut self) -> Result<()> {
+        self.worker.stream.synchronize()?;
+        self.cache.clear();
+        Ok(())
     }
     /// Last successful search's disk work.
     pub fn stats(&self) -> DiskSearchStats {
@@ -617,11 +758,17 @@ impl DiskSearcher {
         self.manager.budget().reserved_bytes()
     }
 }
+struct CachedBlock {
+    storage: Arc<Allocation>,
+    ids: Vec<u32>,
+}
+
 #[derive(Clone, Copy)]
 struct ReadRequest {
     list: usize,
     rows: usize,
     offset: u64,
+    cached: bool,
 }
 
 fn read_blocks(
@@ -634,6 +781,10 @@ fn read_blocks(
 ) -> Result<()> {
     if !prefetch {
         for request in requests {
+            if request.cached {
+                consume(request, &[])?;
+                continue;
+            }
             buffers[0].resize(request.rows * record_bytes, 0);
             file.read_exact_at(&mut buffers[0], request.offset)
                 .map_err(io)?;
@@ -649,6 +800,12 @@ fn read_blocks(
         }
         let reader = scope.spawn(move || -> Result<[Vec<u8>; 2]> {
             for request in requests {
+                if request.cached {
+                    if ready_tx.send((request, Vec::new())).is_err() {
+                        break;
+                    }
+                    continue;
+                }
                 let Ok(mut buffer) = free_rx.recv() else {
                     break;
                 };
@@ -671,7 +828,9 @@ fn read_blocks(
         let outcome = (|| {
             while let Ok((request, buffer)) = ready_rx.recv() {
                 let result = consume(request, &buffer);
-                let _ = free_tx.send(buffer);
+                if !request.cached {
+                    let _ = free_tx.send(buffer);
+                }
                 result?;
             }
             Ok(())
@@ -741,6 +900,7 @@ mod read_tests {
         [(4, 4), (0, 2), (8, 3)]
             .into_iter()
             .map(|(offset, rows)| ReadRequest {
+                cached: false,
                 list: 0,
                 rows,
                 offset,
@@ -782,6 +942,7 @@ mod read_tests {
         for prefetch in [false, true] {
             let mut buffers = Default::default();
             let many = (0..100).map(|_| ReadRequest {
+                cached: false,
                 list: 0,
                 rows: 1,
                 offset: 0,
@@ -793,6 +954,7 @@ mod read_tests {
             let failure = read_blocks(
                 &fixture.file,
                 [ReadRequest {
+                    cached: false,
                     list: 0,
                     rows: 4,
                     offset: 31,
@@ -825,6 +987,47 @@ mod read_tests {
                 &mut buffers,
                 |_, _| panic!("empty read must not reach consumer"),
             )?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    #[test]
+    fn reader_skips_cached_blocks_without_recycling_extra_buffers() -> Result<()> {
+        let file = Temporary::new(&std::env::temp_dir().join("hrxdb-cached-reader"))?;
+        (&file.file).write_all(&[10, 20, 30, 40]).map_err(io)?;
+        for prefetch in [false, true] {
+            let mut buffers = Default::default();
+            for all_hits in [false, true] {
+                let requests = (0..8).map(|i| ReadRequest {
+                    list: 0,
+                    rows: 1,
+                    offset: if i % 2 == 0 { u64::MAX } else { i / 2 },
+                    cached: all_hits || i % 2 == 0,
+                });
+                let mut seen = 0;
+                read_blocks(
+                    &file.file,
+                    requests,
+                    1,
+                    prefetch,
+                    &mut buffers,
+                    |r, bytes| {
+                        if r.cached {
+                            assert!(bytes.is_empty());
+                        } else {
+                            assert_eq!(bytes, [10 * (r.offset + 1) as u8]);
+                        }
+                        seen += 1;
+                        Ok(())
+                    },
+                )?;
+                assert_eq!(seen, 8);
+            }
         }
         Ok(())
     }
