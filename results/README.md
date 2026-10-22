@@ -1,5 +1,65 @@
 # Measured results
 
+## gfx906 disk read-ahead and larger-than-VRAM qualification
+
+Local Radeon VII (16 GiB, gfx906), 2026-10-22, Rust
+`1.101.0-nightly (1a2c4797e 2026-10-21)`, HRX
+`eb516390af8d3df1f3beb669e2f36979c6ce95ed`. Files were built on a Corsair
+Force MP600 NVMe under the checkout's `target` directory. These are local
+measurements, not isolated latency guarantees or cold-SSD throughput claims.
+
+The disk reader now uses two reusable host buffers: one can be filled while
+GPU uploads/scoring consume the other. A single-block request reads inline.
+Both benchmark arms use the same build, kernel schedules, 8,192-row GPU block,
+256 MiB managed ceiling, and one private worker per arm. Build and compilation
+are excluded. Each query/probe/reader shape is warmed before measurement;
+15 generated queries alternate which arm runs first. The records retain raw
+latencies, p95, recall and payload bytes:
+[384 dimensions](gfx906-disk-prefetch-131k-384.json) and
+[768 dimensions](gfx906-disk-prefetch-131k-768.json).
+
+| 131,072 rows / top-10 | Probed lists / 16 | Blocking median | Read-ahead median |
+|---|---:|---:|---:|
+| 384 dimensions | 1 | 3.949 ms | 3.958 ms |
+| 384 dimensions | 4 | 15.045 ms | 13.832 ms |
+| 384 dimensions | 16 | 63.185 ms | 55.757 ms |
+| 768 dimensions | 1 | 7.167 ms | 7.237 ms |
+| 768 dimensions | 4 | 28.946 ms | 26.052 ms |
+| 768 dimensions | 16 | 121.268 ms | 105.562 ms |
+
+For exhaustive search, read-ahead won all 15 pairs at both dimensions. Managed
+allocation counts were identical across arms: 12,823,040 bytes at 384 dimensions
+and 25,407,488 bytes at 768. Single-list probes show no latency improvement in
+these measurements. Recall@10 was 1.0 for all arms on this deliberately
+clustered synthetic dataset; this is not a recall claim for other embeddings.
+
+The [12M × 768 stress record](gfx906-disk-12m-768-stress.json) verifies a corpus
+larger than GPU memory: 18,432,000,000 vector bytes and an 18,528,003,120-byte
+index, with one IVF list and 16,384-row blocks. All four exhaustive queries
+scored all 12 million rows in 733 blocks, returned the expected known matches
+and global zero-score ties, and retained 50,803,712 managed bytes under a
+128 MiB ceiling. The first query took 23.5 s and the others 14.0–16.4 s with
+uncontrolled OS cache state. This validates bounded-memory correctness, not
+interactive full-scan latency. CPU buffers, OS page cache and native/compiler/
+driver allocations are outside the managed count. Building took 181.6 s;
+one-list construction copies the spool sequentially without assignment/scatter.
+
+Additional release-mode Radeon VII checks passed: 10M × 384 resident search
+crossing 4 GiB, the approximately 9.4 GB 8,942,135 × 512 corpus spanning the
+2^32-element shard boundary (including batching and large top-k), and GPU copies
+crossing 4 GiB with offset views. Disk tests compare blocking/read-ahead results
+across dimensions, tails, probes, ties and exclusions; CPU tests cover reader
+cancellation, I/O failures, buffer reuse and one-list/partitioned payload parity.
+
+Reproduce with new filenames on a volume with enough free space:
+
+```sh
+HRX_OFFLINE=1 cargo run --locked --release --example disk_bench -- NEW_NVME_PATH 131072 384 15
+HRX_OFFLINE=1 cargo run --locked --release --example disk_bench -- ANOTHER_NVME_PATH 131072 768 15
+# About 38 GB temporary free space; leaves an 18.5 GB index.
+HRX_OFFLINE=1 cargo run --locked --release --example disk_stress -- LARGE_NVME_PATH
+```
+
 ## WMMA comparison and threshold overflow fixes
 
 The [2026-09-29 qualification](hrx-0.8.11-threshold-fixes.json) covers the

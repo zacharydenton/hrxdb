@@ -104,6 +104,7 @@ let device = Device::open(0)?;
 let mut worker = index.searcher(&device, DiskSearchOptions {
     block_rows: 65_536,
     memory_budget: 512 * 1024 * 1024,
+    ..Default::default()
 })?;
 let exact = worker.search(&[1.0, 0.0, 0.0], 2, lists)?;
 let approximate = worker.search(&[1.0, 0.0, 0.0], 2, 1)?;
@@ -125,9 +126,11 @@ files, then scatters records into the final list layout. Temporary files are
 created beside the destination and removed on success or failure. Disk usage
 peaks near twice the final payload plus four bytes per row. Training RAM scales
 with `training_rows * dimensions` and `lists * dimensions`, not corpus size.
-The initial builder uses per-row seeks; bulk construction throughput is not yet
-tuned. At least `lists` rows are required. Publication refuses an existing
-filename; the complete file is synced before hard-link publication. Keep index
+Multi-list construction uses per-row seeks; bulk construction throughput is
+not yet tuned. One-list indexes copy the spool sequentially, skipping assignment
+and scatter. Only reservoir-selected rows are decoded for training. At least
+`lists` rows are required. Publication refuses an existing filename; the complete
+file is synced before hard-link publication. Keep index
 files immutable while open. This format is separate from native corpus snapshots.
 
 For each query, the worker selects the nearest `nprobe` centroids on the CPU,
@@ -143,18 +146,40 @@ One-list indexes provide a streaming exact-search baseline.
 staging through an HRX budget. Compiler/driver allocations, native internal
 transfer staging, CPU buffers and the OS page cache are additional memory.
 `reserved_bytes()` reports managed usage; staging may grow during warmup.
-CPU read/deinterleave buffers scale with block size. `stats()` reports visited
-lists, rows, payload bytes and blocks for the last successful query. Bytes count
+CPU read/deinterleave buffers scale with block size. `prefetch` defaults to
+`true`: a scoped reader thread fills the next block while the current block is
+uploaded and scored. Two reusable host read buffers bound read-ahead memory,
+with no extra GPU corpus allocation. Single-block queries bypass the reader
+thread. Set `prefetch: false` to use blocking positional reads. Reader cancellation
+and I/O failures release the thread before returning an error. `stats()` reports
+visited lists, rows, payload bytes and blocks for the last successful query. Bytes count
 logical file reads even when the OS serves them from its page cache.
 
-This first implementation performs blocking block reads and transfers and does
-not add an application-level cache, prefetch, double buffering, disk mutation,
-compression or product quantization. Existing resident snapshot/mutation APIs
-remain available independently. Benchmark end-to-end disk latency and recall;
+GPU transfers and scoring remain sequential on one stream. This implementation
+does not add an application-level cache, double-buffered GPU storage, disk
+mutation, compression or product quantization. Existing resident snapshot/mutation
+APIs remain available independently. Benchmark end-to-end disk latency and recall;
 resident Strix Halo timings do not predict this path's performance.
 
 Run the example with a new destination filename:
 
 ```sh
 cargo run --locked --release --example disk_search -- /tmp/example.ivf
+```
+
+Compare blocking reads with read-ahead, reporting latency and recall against an
+exhaustive reference. The benchmark builds synthetic clustered vectors and
+warms the OS file cache; it does not measure cold SSD latency:
+
+```sh
+cargo run --locked --release --example disk_bench -- /path/on/ssd/new-bench.ivf 131072 384 15
+```
+
+For an out-of-core correctness check larger than 16 GiB of vectors, use
+`disk_stress`. Its default 12M × 768 workload needs about 38 GB of temporary
+space beside the destination and leaves an 18.5 GB index. It checks known
+matches, global ties and every row while limiting managed memory to 128 MiB:
+
+```sh
+cargo run --locked --release --example disk_stress -- /path/on/ssd/new-stress.ivf
 ```

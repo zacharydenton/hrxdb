@@ -27,9 +27,10 @@ speedup comparison. [Results and methodology](results/README.md).
 - Disk-backed IVF indexes with bounded GPU blocks, exhaustive or approximate search.
 - Device queries, row gathering and custom scoring followed by GPU top-k.
 
-Search is exact over the stored representation; quantization can change rankings
-relative to the original vectors. Embeddings, metadata and server APIs belong to
-the application.
+Resident search and exhaustive disk search are exact over the stored
+representation; probing fewer disk lists is approximate. Quantization can change
+rankings relative to the original vectors. Embeddings, metadata and server APIs
+belong to the application.
 
 ## Quick start
 

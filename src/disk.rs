@@ -3,6 +3,7 @@ use crate::*;
 use std::{
     fs::{File, OpenOptions},
     io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write},
+    os::unix::fs::FileExt,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -52,12 +53,17 @@ pub struct DiskSearchOptions {
     /// Ceiling for HRX-managed corpus/workspace allocations. Driver, compiler,
     /// native transfer staging and CPU buffers are additional memory.
     pub memory_budget: usize,
+    /// Read the next disk block on a worker thread while the GPU scores the
+    /// current block. Uses two reusable host read buffers; no extra VRAM.
+    /// Enabled by default; single-block queries read inline.
+    pub prefetch: bool,
 }
 impl Default for DiskSearchOptions {
     fn default() -> Self {
         Self {
             block_rows: 65_536,
             memory_budget: 512 * 1024 * 1024,
+            prefetch: true,
         }
     }
 }
@@ -230,15 +236,16 @@ impl DiskIndex {
                 let inverse = encode(input.as_ref(), dimensions, padded, &mut record)?;
                 record[4..8].copy_from_slice(&inverse.to_le_bytes());
                 writer.write_all(&record).map_err(io)?;
-                decode_vector(&record, dimensions, &mut row);
                 random ^= random << 13;
                 random ^= random >> 7;
                 random ^= random << 17;
                 if sample.len() < options.training_rows {
+                    decode_vector(&record, dimensions, &mut row);
                     sample.push(row.clone());
                 } else {
                     let slot = (random % (count as u64 + 1)) as usize;
                     if slot < sample.len() {
+                        decode_vector(&record, dimensions, &mut row);
                         sample[slot].clone_from(&row);
                     }
                 }
@@ -254,7 +261,9 @@ impl DiskIndex {
         let centroids = train(&sample, dimensions, options);
         drop(sample);
         let mut counts = vec![0; options.lists];
-        {
+        if options.lists == 1 {
+            counts[0] = count;
+        } else {
             let mut spool_file = &spool.file;
             spool_file.seek(SeekFrom::Start(0)).map_err(io)?;
             let mut reader = BufReader::new(spool_file);
@@ -289,7 +298,11 @@ impl DiskIndex {
             cursors.push(at);
             at += n as u64 * record_bytes as u64;
         }
-        {
+        if options.lists == 1 {
+            let mut spool_file = &spool.file;
+            spool_file.seek(SeekFrom::Start(0)).map_err(io)?;
+            std::io::copy(&mut spool_file, &mut file).map_err(io)?;
+        } else {
             let mut spool_file = &spool.file;
             spool_file.seek(SeekFrom::Start(0)).map_err(io)?;
             let mut reader = BufReader::new(spool_file);
@@ -407,7 +420,8 @@ pub struct DiskSearcher {
     storage: Arc<Allocation>,
     capacity: usize,
     manager: hrx::residency::ResidencyManager,
-    records: Vec<u8>,
+    read_buffers: [Vec<u8>; 2],
+    prefetch: bool,
     vectors: Vec<u8>,
     norms: Vec<u8>,
     ids: Vec<u32>,
@@ -444,7 +458,8 @@ impl DiskSearcher {
             storage,
             capacity,
             manager,
-            records: Vec::new(),
+            read_buffers: Default::default(),
+            prefetch: options.prefetch,
             vectors: Vec::new(),
             norms: Vec::new(),
             ids: Vec::new(),
@@ -499,21 +514,45 @@ impl DiskSearcher {
             lists: nprobe,
             ..Default::default()
         };
-        for (list, _) in lists {
-            self.index
-                .file
-                .seek(SeekFrom::Start(self.index.offsets[list]))
-                .map_err(io)?;
-            let mut previous = None;
-            for start in (0..self.index.counts[list]).step_by(self.capacity) {
-                let rows = (self.index.counts[list] - start).min(self.capacity);
-                self.records.resize(rows * record_bytes, 0);
-                self.index.file.read_exact(&mut self.records).map_err(io)?;
+        let file = self.index.file.try_clone().map_err(io)?;
+        let capacity = self.capacity;
+        let selected: Vec<_> = lists
+            .into_iter()
+            .map(|(list, _)| (list, self.index.offsets[list], self.index.counts[list]))
+            .collect();
+        let prefetch = self.prefetch
+            && selected
+                .iter()
+                .map(|&(_, _, count)| count.div_ceil(capacity))
+                .sum::<usize>()
+                > 1;
+        let requests = selected.into_iter().flat_map(move |(list, offset, count)| {
+            (0..count).step_by(capacity).map(move |start| ReadRequest {
+                list,
+                rows: (count - start).min(capacity),
+                offset: offset + (start * record_bytes) as u64,
+            })
+        });
+        let mut buffers = std::mem::take(&mut self.read_buffers);
+        let mut previous = None;
+        let mut current_list = None;
+        let outcome = read_blocks(
+            &file,
+            requests,
+            record_bytes,
+            prefetch,
+            &mut buffers,
+            |request, records| {
+                let rows = request.rows;
+                if current_list != Some(request.list) {
+                    previous = None;
+                    current_list = Some(request.list);
+                }
                 self.vectors.clear();
                 self.norms.clear();
                 self.ids.clear();
                 let mut local_excluded = Vec::new();
-                for (local, record) in self.records.chunks_exact(record_bytes).enumerate() {
+                for (local, record) in records.chunks_exact(record_bytes).enumerate() {
                     let id = u32::from_le_bytes(record[..4].try_into().unwrap());
                     if id as usize >= self.index.count || previous.is_some_and(|p| p >= id) {
                         return Err(invalid("invalid or unordered disk posting ID"));
@@ -560,8 +599,11 @@ impl DiskSearcher {
                 stats.rows += rows;
                 stats.bytes += (rows * record_bytes) as u64;
                 stats.blocks += 1;
-            }
-        }
+                Ok(())
+            },
+        );
+        self.read_buffers = buffers;
+        outcome?;
         self.stats = stats;
         Ok(result)
     }
@@ -575,6 +617,84 @@ impl DiskSearcher {
         self.manager.budget().reserved_bytes()
     }
 }
+#[derive(Clone, Copy)]
+struct ReadRequest {
+    list: usize,
+    rows: usize,
+    offset: u64,
+}
+
+fn read_blocks(
+    file: &File,
+    requests: impl Iterator<Item = ReadRequest> + Send,
+    record_bytes: usize,
+    prefetch: bool,
+    buffers: &mut [Vec<u8>; 2],
+    mut consume: impl FnMut(ReadRequest, &[u8]) -> Result<()>,
+) -> Result<()> {
+    if !prefetch {
+        for request in requests {
+            buffers[0].resize(request.rows * record_bytes, 0);
+            file.read_exact_at(&mut buffers[0], request.offset)
+                .map_err(io)?;
+            consume(request, &buffers[0])?;
+        }
+        return Ok(());
+    }
+    std::thread::scope(|scope| {
+        let (free_tx, free_rx) = std::sync::mpsc::sync_channel(2);
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+        for buffer in std::mem::take(buffers) {
+            free_tx.send(buffer).expect("reader channel has a receiver");
+        }
+        let reader = scope.spawn(move || -> Result<[Vec<u8>; 2]> {
+            for request in requests {
+                let Ok(mut buffer) = free_rx.recv() else {
+                    break;
+                };
+                buffer.resize(request.rows * record_bytes, 0);
+                file.read_exact_at(&mut buffer, request.offset)
+                    .map_err(io)?;
+                if ready_tx.send((request, buffer)).is_err() {
+                    break;
+                }
+            }
+            // Signal EOF before recovering reusable buffers. On cancellation,
+            // dropping the consumer's channels releases either blocked send.
+            drop(ready_tx);
+            let mut recovered = free_rx.into_iter();
+            Ok([
+                recovered.next().unwrap_or_default(),
+                recovered.next().unwrap_or_default(),
+            ])
+        });
+        let outcome = (|| {
+            while let Ok((request, buffer)) = ready_rx.recv() {
+                let result = consume(request, &buffer);
+                let _ = free_tx.send(buffer);
+                result?;
+            }
+            Ok(())
+        })();
+        drop(ready_rx);
+        drop(free_tx);
+        let read_result = reader
+            .join()
+            .map_err(|_| invalid("disk reader thread panicked"))?;
+        // Preserve the scoring error if cancellation also interrupted the reader.
+        match read_result {
+            Ok(recovered) => {
+                *buffers = recovered;
+                outcome
+            }
+            Err(error) => {
+                outcome?;
+                Err(error)
+            }
+        }
+    })
+}
+
 fn block_corpus(
     index: &DiskIndex,
     device: Device,
@@ -603,5 +723,109 @@ fn block_corpus(
             gather: Default::default(),
             writer: Default::default(),
         }),
+    }
+}
+
+#[cfg(test)]
+mod read_tests {
+    use super::*;
+
+    fn fixture() -> Temporary {
+        let temporary = Temporary::new(&std::env::temp_dir().join("hrxdb-reader")).unwrap();
+        (&temporary.file)
+            .write_all(&(0..32).collect::<Vec<u8>>())
+            .unwrap();
+        temporary
+    }
+    fn requests() -> impl Iterator<Item = ReadRequest> + Send {
+        [(4, 4), (0, 2), (8, 3)]
+            .into_iter()
+            .map(|(offset, rows)| ReadRequest {
+                list: 0,
+                rows,
+                offset,
+            })
+    }
+
+    #[test]
+    fn positional_reads_preserve_order_and_reuse_two_buffers() -> Result<()> {
+        let fixture = fixture();
+        for prefetch in [false, true] {
+            let mut buffers = Default::default();
+            for _ in 0..3 {
+                let mut seen = Vec::new();
+                read_blocks(
+                    &fixture.file,
+                    requests(),
+                    1,
+                    prefetch,
+                    &mut buffers,
+                    |_, data| {
+                        seen.push(data.to_vec());
+                        Ok(())
+                    },
+                )?;
+                assert_eq!(seen, [vec![4, 5, 6, 7], vec![0, 1], vec![8, 9, 10]]);
+                assert!(buffers.iter().all(|b| b.capacity() <= 8));
+                assert_eq!((&fixture.file).stream_position().unwrap(), 32);
+                if prefetch {
+                    assert!(buffers.iter().all(|b| b.capacity() > 0));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cancellation_and_io_failures_release_the_reader_and_allow_retry() -> Result<()> {
+        let fixture = fixture();
+        for prefetch in [false, true] {
+            let mut buffers = Default::default();
+            let many = (0..100).map(|_| ReadRequest {
+                list: 0,
+                rows: 1,
+                offset: 0,
+            });
+            let failure = read_blocks(&fixture.file, many, 1, prefetch, &mut buffers, |_, _| {
+                Err(invalid("consumer stopped"))
+            });
+            assert!(matches!(failure, Err(Error::Message(m)) if m == "consumer stopped"));
+            let failure = read_blocks(
+                &fixture.file,
+                [ReadRequest {
+                    list: 0,
+                    rows: 4,
+                    offset: 31,
+                }]
+                .into_iter(),
+                1,
+                prefetch,
+                &mut buffers,
+                |_, _| panic!("failed read must not reach consumer"),
+            );
+            assert!(failure.is_err());
+            let mut rows = 0;
+            read_blocks(
+                &fixture.file,
+                requests(),
+                1,
+                prefetch,
+                &mut buffers,
+                |r, _| {
+                    rows += r.rows;
+                    Ok(())
+                },
+            )?;
+            assert_eq!(rows, 9);
+            read_blocks(
+                &fixture.file,
+                std::iter::empty(),
+                1,
+                prefetch,
+                &mut buffers,
+                |_, _| panic!("empty read must not reach consumer"),
+            )?;
+        }
+        Ok(())
     }
 }

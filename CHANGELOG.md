@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Overlap disk reads with GPU scoring using optional two-buffer host read-ahead,
+  with cancellation/error coverage and unchanged GPU memory requirements.
+- Copy single-list disk indexes sequentially and decode only selected training
+  samples; add disk latency/recall and larger-than-VRAM stress examples.
 - Add gfx906 wave64 scan/selection, SIMT batch scoring and shared host staging.
 - Pin HRX with discrete VRAM allocation and transfer support; migrate Loom facts
   to the current `multiple_of` spelling.

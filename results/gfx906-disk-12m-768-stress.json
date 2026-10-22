@@ -1,0 +1,57 @@
+{
+  "block_rows": 16384,
+  "build_seconds": 181.636162043,
+  "dimensions": 768,
+  "file_bytes": 18528003120,
+  "larger_than_16_gib": true,
+  "memory_budget": 134217728,
+  "prefetch": true,
+  "rows": 12000000,
+  "searches": [
+    {
+      "blocks": 733,
+      "expected_id": 0,
+      "managed_bytes": 50803712,
+      "payload_bytes_read": 18528000000,
+      "rows_scored": 12000000,
+      "search_ms": 23516.875147
+    },
+    {
+      "blocks": 733,
+      "expected_id": 4000000,
+      "managed_bytes": 50803712,
+      "payload_bytes_read": 18528000000,
+      "rows_scored": 12000000,
+      "search_ms": 13978.558713
+    },
+    {
+      "blocks": 733,
+      "expected_id": 6000000,
+      "managed_bytes": 50803712,
+      "payload_bytes_read": 18528000000,
+      "rows_scored": 12000000,
+      "search_ms": 14622.150322
+    },
+    {
+      "blocks": 733,
+      "expected_id": 11999999,
+      "managed_bytes": 50803712,
+      "payload_bytes_read": 18528000000,
+      "rows_scored": 12000000,
+      "search_ms": 16429.725898
+    }
+  ],
+  "target": "gfx906",
+  "timing": "end-to-end; OS cache state is uncontrolled; not a cold-disk benchmark",
+  "validation": "exact IDs, deterministic zero-score ties, scores, row coverage and managed ceiling",
+  "vector_bytes": 18432000000,
+  "environment": {
+    "date": "2026-10-22",
+    "gpu": "AMD Radeon VII, 16 GiB, gfx906",
+    "storage": "Corsair Force MP600 NVMe; files under target/disk-bench-data on /dev/nvme0n1p2",
+    "rustc": "1.101.0-nightly (1a2c4797e 2026-10-21)",
+    "hrx_revision": "eb516390af8d3df1f3beb669e2f36979c6ce95ed",
+    "timing_tool": "Rust std::time::Instant; GPU work runs sequentially in the harness"
+  },
+  "command": "HRX_OFFLINE=1 cargo run --locked --release --example disk_stress -- NEW_NVME_PATH"
+}

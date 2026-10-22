@@ -133,6 +133,7 @@ fn disk_exact_matches_resident_across_blocks_lists_ties_and_exclusions() -> hrxd
         DiskSearchOptions {
             block_rows: 256,
             memory_budget: budget,
+            ..Default::default()
         },
     )?;
     disk.search(&[1.0, 0.0, 0.0], 5, 4)?;
@@ -177,7 +178,8 @@ fn disk_exact_matches_resident_across_blocks_lists_ties_and_exclusions() -> hrxd
                 &device,
                 DiskSearchOptions {
                     block_rows: 256,
-                    memory_budget: 1024
+                    memory_budget: 1024,
+                    ..Default::default()
                 }
             )
             .is_err()
@@ -206,6 +208,7 @@ fn disk_search_preserves_wide_dimensions_and_budget() -> hrxdb::Result<()> {
             DiskSearchOptions {
                 block_rows: 257,
                 memory_budget: budget,
+                ..Default::default()
             },
         )?;
         for query in [&data[0], &data[123], &data[776]] {
@@ -216,5 +219,67 @@ fn disk_search_preserves_wide_dimensions_and_budget() -> hrxdb::Result<()> {
             assert!(disk.reserved_bytes() <= budget);
         }
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires gfx906 or gfx1151"]
+fn prefetch_matches_blocking_for_probes_ties_and_exclusions() -> hrxdb::Result<()> {
+    let path = TestFile::new();
+    let device = Device::open(0)?;
+    DiskIndex::build(&path.0, 3, rows(), options(4))?;
+    let worker = |prefetch| {
+        DiskIndex::open(&path.0)?.searcher(
+            &device,
+            DiskSearchOptions {
+                block_rows: 256,
+                memory_budget: 16 * 1024 * 1024,
+                prefetch,
+            },
+        )
+    };
+    let mut blocking = worker(false)?;
+    let mut prefetch = worker(true)?;
+    for probes in [1, 2, 4] {
+        for k in [1, 33, 1024] {
+            for query in [[1.0, 0.0, 0.0], [-1.0, -0.1, -0.5]] {
+                let expected = blocking.search_excluding(&query, k, probes, &[0, 7, 2056])?;
+                let actual = prefetch.search_excluding(&query, k, probes, &[0, 7, 2056])?;
+                assert_eq!(actual, expected);
+                assert_eq!(prefetch.stats().rows, blocking.stats().rows);
+                assert_eq!(prefetch.stats().bytes, blocking.stats().bytes);
+                assert_eq!(prefetch.reserved_bytes(), blocking.reserved_bytes());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn single_list_copy_preserves_the_partitioned_posting_payload() -> hrxdb::Result<()> {
+    let one = TestFile::new();
+    let partitioned = TestFile::new();
+    let data = rows();
+    DiskIndex::build(
+        &one.0,
+        3,
+        &data,
+        DiskBuildOptions {
+            lists: 1,
+            training_rows: 1,
+            iterations: 1,
+        },
+    )?;
+    DiskIndex::build(&partitioned.0, 3, &data, options(4))?;
+    let a = std::fs::read(&one.0)?;
+    let b = std::fs::read(&partitioned.0)?;
+    let mut records: Vec<_> = b[40 + 4 * (8 + 3 * 4)..]
+        .as_chunks::<264>()
+        .0
+        .iter()
+        .map(|r| r.as_slice())
+        .collect();
+    records.sort_unstable_by_key(|r| u32::from_le_bytes(r[..4].try_into().unwrap()));
+    assert_eq!(a[40 + 8 + 3 * 4..], records.concat());
     Ok(())
 }
