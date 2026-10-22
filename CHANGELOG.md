@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Score cached disk blocks directly in GPU memory, removing cache-hit copies
+  while releasing scoring bindings before cache eviction or clearing.
+
 - Add opt-in, budgeted GPU block caching with LRU eviction, protected pending
   hits, explicit clearing and read/upload/cache counters. Reuse scoring graphs
   for blocks of unchanged shape and preserve per-query exclusions on cache hits.

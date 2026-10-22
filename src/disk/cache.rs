@@ -30,13 +30,13 @@ impl<T> BlockCache<T> {
     pub(super) fn bytes(&self) -> usize {
         self.entries.len() * self.slot_bytes
     }
-    pub(super) fn get(&mut self, key: u64) -> Option<&T> {
+    pub(super) fn get_mut(&mut self, key: u64) -> Option<&mut T> {
         let entry = self.entries.get_mut(&key)?;
         self.order.remove(&(entry.touched, key));
         self.clock = self.clock.wrapping_add(1);
         entry.touched = self.clock;
         self.order.insert((entry.touched, key));
-        Some(&entry.value)
+        Some(&mut entry.value)
     }
     pub(super) fn insert(&mut self, key: u64, value: T) {
         debug_assert!(self.bytes() + self.slot_bytes <= self.limit);
@@ -66,13 +66,13 @@ mod tests {
         let mut cache = BlockCache::new(20, 10);
         cache.insert(100, "first");
         cache.insert(200, "second");
-        assert_eq!(cache.get(100), Some(&"first"));
+        assert_eq!(cache.get_mut(100).copied(), Some("first"));
         let pinned = [200].into_iter().collect();
         assert_eq!(cache.evict(&pinned), Some("first"));
         assert_eq!(cache.bytes(), 10);
         assert_eq!(cache.evict(&pinned), None);
         cache.insert(300, "third");
-        assert_eq!(cache.get(200), Some(&"second"));
+        assert_eq!(cache.get_mut(200).copied(), Some("second"));
         assert_eq!(cache.evict(&Default::default()), Some("third"));
         assert_eq!(cache.evict(&Default::default()), Some("second"));
         assert_eq!(cache.bytes(), 0);

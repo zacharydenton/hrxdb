@@ -1,6 +1,39 @@
 # Measured results
 
+## gfx906 direct cached-block scoring
+
+Cached disk blocks now bind directly to scoring kernels. Each entry retains one
+command graph for its latest k and exclusion mode; eviction drops that graph
+with the allocation. A private binding path reuses compiled scans and fixed
+workspaces without copying compilation reports on every block.
+
+Radeon VII, 2026-10-22, same environment and 1M × 384 hot-cluster workload as the
+copy-based cache record below: 8,192-row blocks, 256 MiB cache, 15 samples,
+rotating serial arms, warm OS/GPU caches. Raw samples and counters are in the
+[direct-scoring record](gfx906-disk-cache-direct-hot-1m-384.json).
+
+| Probed lists / 16 | Blocking median | Read-ahead median | Direct GPU-cache median |
+|---|---:|---:|---:|
+| 1 | 19.553 ms | 18.640 ms | 0.924 ms |
+| 4 | 89.368 ms | 88.870 ms | 49.492 ms |
+| 16 | 361.912 ms | 327.419 ms | 231.435 ms |
+
+The warmed hot list hits all eight blocks with zero posting reads and vector
+uploads. Managed cache and total worker bytes remain unchanged from the earlier
+cache record. Recall@10 remains 1.0 against the exhaustive stored-FP16 reference
+on this synthetic workload. The earlier copy-based hot-list median was 3.949 ms;
+that is a separate run, with timing variation, rather than an interleaved
+comparison. These measurements do not establish production recall or cold-disk
+latency. Generated fixtures were removed after measurement.
+
+The six GPU disk tests pass with direct bindings, including changed queries,
+k/exclusion modes, wide dimensions, eviction, tight ceilings and complete
+cache-memory release after clearing. CPU tests, Clippy, rustdoc, doctests and
+package verification also pass. Reproduce using the 1M × 384 command below.
+
 ## gfx906 bounded GPU block cache
+
+This earlier record uses commit `44480ea`, with copy-based cache hits.
 
 The optional GPU block cache retains immutable vectors/norms and original ID
 maps, with GPU bytes charged inside the disk worker's managed ceiling. Hits

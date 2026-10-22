@@ -590,29 +590,20 @@ impl DiskSearcher {
                     current_list = Some(request.list);
                 }
                 self.worker.stream.synchronize()?;
+                let mut cached_storage = None;
+                let mut cached_graph = None;
                 if request.cached {
                     let entry = self
                         .cache
-                        .get(request.offset)
+                        .get_mut(request.offset)
                         .ok_or_else(|| invalid("planned GPU cache block is missing"))?;
                     if entry.ids.len() != rows || previous.is_some_and(|p| p >= entry.ids[0]) {
                         return Err(invalid("invalid cached posting order"));
                     }
                     previous = entry.ids.last().copied();
                     self.ids.clone_from(&entry.ids);
-                    self.worker.stream.copy(
-                        self.storage
-                            .data
-                            .try_slice(0, rows * self.index.padded * 2)?,
-                        entry
-                            .storage
-                            .data
-                            .try_slice(0, rows * self.index.padded * 2)?,
-                    )?;
-                    self.worker.stream.copy(
-                        self.storage.norms.try_slice(0, rows * 4)?,
-                        entry.storage.norms.try_slice(0, rows * 4)?,
-                    )?;
+                    cached_storage = Some(entry.storage.clone());
+                    cached_graph = entry.graph.take();
                     stats.cache_hits += 1;
                 } else {
                     self.vectors.clear();
@@ -655,7 +646,28 @@ impl DiskSearcher {
                 } else {
                     self.prepare_cache_entry(rows, &pinned, &mut stats)?
                 };
-                if self.worker.len() != rows {
+                let direct = cached_storage.is_some();
+                if direct || self.worker.len() != rows {
+                    let corpus = block_corpus(
+                        &self.index,
+                        self.worker.corpus.inner.device.clone(),
+                        self.worker.stream.device_id(),
+                        cached_storage.unwrap_or_else(|| self.storage.clone()),
+                        rows,
+                        self.manager.budget(),
+                    );
+                    self.bind_block(corpus);
+                }
+                if direct {
+                    self.worker.search_graph = cached_graph;
+                }
+                let neighbors = self.worker.search_excluding(query, k, &local_excluded);
+                if direct {
+                    // Keep one reusable graph with its cache entry. The worker
+                    // must release every cache reference before any eviction.
+                    self.cache.get_mut(request.offset).unwrap().graph =
+                        self.worker.search_graph.take();
+                    // Restore even when scoring returns an error.
                     let corpus = block_corpus(
                         &self.index,
                         self.worker.corpus.inner.device.clone(),
@@ -664,9 +676,9 @@ impl DiskSearcher {
                         rows,
                         self.manager.budget(),
                     );
-                    self.worker.set_corpus(corpus)?;
+                    self.bind_block(corpus);
                 }
-                let neighbors = self.worker.search_excluding(query, k, &local_excluded)?;
+                let neighbors = neighbors?;
                 if let Some(entry) = admission {
                     self.cache.insert(request.offset, entry);
                 }
@@ -690,6 +702,16 @@ impl DiskSearcher {
         outcome?;
         self.stats = stats;
         Ok(result)
+    }
+    fn bind_block(&mut self, corpus: Corpus) {
+        // Every private block uses the same device, padded dimensions and full
+        // allocation capacity. Only storage bindings and logical rows change;
+        // compiled scans and preallocated workspaces remain valid. Avoid the
+        // general set_corpus path's report copies and workspace reconciliation.
+        debug_assert_eq!(corpus.capacity_range(), self.worker.corpus.capacity_range());
+        self.worker.search_graph = None;
+        self.worker.count = corpus.len();
+        self.worker.corpus = corpus;
     }
     fn prepare_cache_entry(
         &mut self,
@@ -734,6 +756,7 @@ impl DiskSearcher {
         Ok(Some(CachedBlock {
             storage,
             ids: self.ids.clone(),
+            graph: None,
         }))
     }
     /// GPU buffer bytes retained in this worker's block cache, including slack.
@@ -759,6 +782,7 @@ impl DiskSearcher {
     }
 }
 struct CachedBlock {
+    graph: Option<(usize, bool, hrx::GraphExec)>,
     storage: Arc<Allocation>,
     ids: Vec<u32>,
 }

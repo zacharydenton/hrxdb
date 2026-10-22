@@ -197,11 +197,15 @@ consumed. If cache capacity or the shared ceiling cannot admit a block, the
 query uses its streaming workspace. An entry becomes reusable only after its
 upload/copy and scoring have completed successfully.
 
-Hits skip posting-file reads and host vector uploads, copying the immutable
-GPU block into the existing scoring workspace with GPU-local copies. Query
-exclusions are rebuilt from original insertion IDs on every hit. Cache entries
-do not store scores, query results or exclusion state. Existing kernel bindings
-and command graphs can be reused for blocks of identical shape.
+Hits skip posting-file reads and host vector uploads. Scoring kernels bind
+directly to the immutable cached vectors and norms, avoiding GPU-local copies
+into the streaming workspace. Query exclusions are rebuilt from original
+insertion IDs on every hit. Cache entries do not store scores, query results
+or exclusion state. Each entry retains one reusable command graph for its
+latest result count and exclusion mode. The worker returns to its streaming
+allocation after scoring; eviction and clearing drop both the cached allocation
+and its graph. Streaming blocks of identical shape also reuse their command
+graph.
 
 `clear_cache()` drains pending work and releases cached blocks and their host ID
 maps, keeping the streaming workspace and read buffers. Caches and managed
