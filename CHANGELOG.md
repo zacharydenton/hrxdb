@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Merge disk block top-k results in linear time using reusable bounded host
+  scratch, preserving score ordering, insertion-ID ties and signed zeros.
+
 - Score cached disk blocks directly in GPU memory, removing cache-hit copies
   while releasing scoring bindings before cache eviction or clearing.
 

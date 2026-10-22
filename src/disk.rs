@@ -1,6 +1,7 @@
 //! Immutable disk-backed IVF storage with bounded GPU working sets.
 use crate::*;
 mod cache;
+mod merge;
 use cache::BlockCache;
 use std::{
     fs::{File, OpenOptions},
@@ -529,7 +530,8 @@ impl DiskSearcher {
         // Physical order improves I/O locality; result ordering is independent.
         lists.sort_unstable_by_key(|v| v.0);
         let record_bytes = self.index.padded * 2 + 8;
-        let mut result = Vec::new();
+        let mut result = Vec::with_capacity(k);
+        let mut merge_scratch = Vec::with_capacity(k);
         let mut stats = DiskSearchStats {
             lists: nprobe,
             ..Default::default()
@@ -678,21 +680,15 @@ impl DiskSearcher {
                     );
                     self.bind_block(corpus);
                 }
-                let neighbors = neighbors?;
+                let mut neighbors = neighbors?;
                 if let Some(entry) = admission {
                     self.cache.insert(request.offset, entry);
                 }
                 pinned.remove(&request.offset);
-                result.extend(neighbors.into_iter().map(|n| Neighbor {
-                    id: self.ids[n.id as usize],
-                    similarity: n.similarity,
-                }));
-                result.sort_unstable_by(|a, b| {
-                    b.similarity
-                        .total_cmp(&a.similarity)
-                        .then_with(|| a.id.cmp(&b.id))
-                });
-                result.truncate(k);
+                for neighbor in &mut neighbors {
+                    neighbor.id = self.ids[neighbor.id as usize];
+                }
+                merge::merge(&mut result, neighbors, &mut merge_scratch, k);
                 stats.rows += rows;
                 stats.blocks += 1;
                 Ok(())

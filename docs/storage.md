@@ -197,6 +197,11 @@ consumed. If cache capacity or the shared ceiling cannot admit a block, the
 query uses its streaming workspace. An entry becomes reusable only after its
 upload/copy and scoring have completed successfully.
 
+Block-local top-k results merge on the CPU using two reusable buffers of at
+most `k` neighbors each. Sorted blocks merge in linear time; a block whose
+GPU ordering differs from the host total ordering (for example, signed zeros)
+is sorted before merging. Original insertion IDs break score ties.
+
 Hits skip posting-file reads and host vector uploads. Scoring kernels bind
 directly to the immutable cached vectors and norms, avoiding GPU-local copies
 into the streaming workspace. Query exclusions are rebuilt from original
