@@ -126,8 +126,12 @@ files, then scatters records into the final list layout. Temporary files are
 created beside the destination and removed on success or failure. Disk usage
 peaks near twice the final payload plus four bytes per row. Training RAM scales
 with `training_rows * dimensions` and `lists * dimensions`, not corpus size.
-Multi-list construction uses per-row seeks; bulk construction throughput is
-not yet tuned. One-list indexes copy the spool sequentially, skipping assignment
+Multi-list construction groups records by list in 8 MiB input batches and
+issues one positional write per touched list per batch. Two payload buffers
+use at most 16 MiB combined, plus a bounded row-order array; the buffers are
+independent of corpus size and list count. Grouping preserves insertion-ID
+order within and across batches. Bulk construction throughput is not yet
+qualified. One-list indexes copy the spool sequentially, skipping assignment
 and scatter. Only reservoir-selected rows are decoded for training. At least
 `lists` rows are required. Publication refuses an existing filename; the complete
 file is synced before hard-link publication. Keep index

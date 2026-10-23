@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Batch multi-list posting construction into bounded, list-grouped positional
+  writes, preserving the disk format and insertion order without per-row seeks.
+
 - Skip centroid scoring for exhaustive disk searches and partially select
   approximate-search lists, preserving deterministic routing and file order.
 

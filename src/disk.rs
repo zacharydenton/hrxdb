@@ -3,6 +3,7 @@ use crate::*;
 mod cache;
 mod merge;
 mod routing;
+mod scatter;
 use cache::BlockCache;
 use std::{
     fs::{File, OpenOptions},
@@ -213,8 +214,8 @@ impl DiskIndex {
     /// and disk staging. Input is consumed once; IDs preserve input positions.
     /// Publishes only a complete, synced file and refuses an existing destination.
     /// Temporary disk usage peaks near twice the final payload plus 4 bytes/row.
-    /// Posting construction currently uses per-row seeks; build throughput is
-    /// intended as a correctness baseline, not a bulk-ingest benchmark.
+    /// Multi-list construction groups writes in bounded host batches, preserving
+    /// insertion order within each list.
     pub fn build<I, R>(
         path: impl AsRef<Path>,
         dimensions: usize,
@@ -328,15 +329,15 @@ impl DiskIndex {
             let mut assign_file = &assignments.file;
             assign_file.seek(SeekFrom::Start(0)).map_err(io)?;
             let mut labels = BufReader::new(assign_file);
-            for _ in 0..count {
-                reader.read_exact(&mut record).map_err(io)?;
-                let mut label = [0; 4];
-                labels.read_exact(&mut label).map_err(io)?;
-                let list = u32::from_le_bytes(label) as usize;
-                file.seek(SeekFrom::Start(cursors[list])).map_err(io)?;
-                file.write_all(&record).map_err(io)?;
-                cursors[list] += record_bytes as u64;
-            }
+            scatter::scatter(
+                &mut reader,
+                &mut labels,
+                &output.file,
+                &mut cursors,
+                count,
+                record_bytes,
+                scatter::BATCH_BYTES,
+            )?;
         }
         file.sync_all().map_err(io)?;
         std::fs::hard_link(&output.path, path).map_err(io)?;
