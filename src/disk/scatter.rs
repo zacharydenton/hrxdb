@@ -3,19 +3,34 @@ use super::*;
 
 pub(super) const BATCH_BYTES: usize = 8 * 1024 * 1024;
 
+/// Where each list's region starts, how many rows it holds, and how many of
+/// them have been written. A region is the list's ids, then its inverse norms,
+/// then its vectors, each in row order.
+pub(super) struct Lists<'a> {
+    pub(super) bases: &'a [u64],
+    pub(super) counts: &'a [usize],
+    pub(super) filled: Vec<usize>,
+}
+
+/// Write spooled records -- id, inverse norm, vector -- into their lists'
+/// columns, a batch at a time. Returns the runs written, each one write per
+/// column.
 pub(super) fn scatter(
     records: &mut impl Read,
     labels: &mut impl Read,
     output: &File,
-    cursors: &mut [u64],
+    lists: &mut Lists,
     count: usize,
     record_bytes: usize,
     batch_bytes: usize,
 ) -> Result<usize> {
+    let vector_bytes = record_bytes - 8;
     let batch_rows = (batch_bytes / record_bytes).max(1).min(count);
     let mut input = vec![0; batch_rows * record_bytes];
     let mut order = Vec::with_capacity(batch_rows);
-    let mut grouped = Vec::with_capacity(input.len());
+    let mut ids = Vec::with_capacity(batch_rows * 4);
+    let mut norms = Vec::with_capacity(batch_rows * 4);
+    let mut vectors = Vec::with_capacity(batch_rows * vector_bytes);
     let mut writes = 0;
     let mut remaining = count;
     while remaining > 0 {
@@ -28,7 +43,7 @@ pub(super) fn scatter(
             let mut label = [0; 4];
             labels.read_exact(&mut label).map_err(io)?;
             let list = u32::from_le_bytes(label) as usize;
-            if list >= cursors.len() {
+            if list >= lists.bases.len() {
                 return Err(invalid("invalid posting assignment"));
             }
             order.push((list, row));
@@ -39,14 +54,33 @@ pub(super) fn scatter(
         let mut start = 0;
         while start < order.len() {
             let list = order[start].0;
-            grouped.clear();
+            ids.clear();
+            norms.clear();
+            vectors.clear();
             while start < order.len() && order[start].0 == list {
-                let row = order[start].1;
-                grouped.extend_from_slice(&input[row * record_bytes..(row + 1) * record_bytes]);
+                let record = &input[order[start].1 * record_bytes..][..record_bytes];
+                ids.extend_from_slice(&record[..4]);
+                norms.extend_from_slice(&record[4..8]);
+                vectors.extend_from_slice(&record[8..]);
                 start += 1;
             }
-            output.write_all_at(&grouped, cursors[list]).map_err(io)?;
-            cursors[list] += grouped.len() as u64;
+            let (base, n, at) = (
+                lists.bases[list],
+                lists.counts[list] as u64,
+                lists.filled[list] as u64,
+            );
+            let run = ids.len() / 4;
+            if at + run as u64 > n {
+                return Err(invalid("posting list overflow"));
+            }
+            output.write_all_at(&ids, base + at * 4).map_err(io)?;
+            output
+                .write_all_at(&norms, base + n * 4 + at * 4)
+                .map_err(io)?;
+            output
+                .write_all_at(&vectors, base + n * 8 + at * vector_bytes as u64)
+                .map_err(io)?;
+            lists.filled[list] += run;
             writes += 1;
         }
         remaining -= rows;
@@ -69,17 +103,26 @@ mod tests {
                     .map(|i| (i.wrapping_mul(37) % 251) as u8)
                     .collect();
                 let mut expected = vec![0x5a; 19];
-                let mut cursors = Vec::new();
+                let mut bases = Vec::new();
+                let mut counts = Vec::new();
                 for list in 0..lists {
-                    cursors.push(expected.len() as u64);
-                    for (row, &label) in labels.iter().enumerate() {
-                        if label as usize == list {
-                            expected.extend_from_slice(
-                                &records[row * record_bytes..(row + 1) * record_bytes],
-                            );
+                    bases.push(expected.len() as u64);
+                    let rows: Vec<_> = (0..count)
+                        .filter(|&row| labels[row] as usize == list)
+                        .map(|row| &records[row * record_bytes..(row + 1) * record_bytes])
+                        .collect();
+                    counts.push(rows.len());
+                    for range in [0..4, 4..8, 8..record_bytes] {
+                        for record in &rows {
+                            expected.extend_from_slice(&record[range.clone()]);
                         }
                     }
                 }
+                let mut layout = Lists {
+                    bases: &bases,
+                    counts: &counts,
+                    filled: vec![0; lists],
+                };
                 let output = Temporary::new(&std::env::temp_dir().join("hrxdb-scatter"))?;
                 output.file.set_len(expected.len() as u64).map_err(io)?;
                 output.file.write_all_at(&[0x5a; 19], 0).map_err(io)?;
@@ -88,7 +131,7 @@ mod tests {
                     &mut records.as_slice(),
                     &mut label_bytes.as_slice(),
                     &output.file,
-                    &mut cursors,
+                    &mut layout,
                     count,
                     record_bytes,
                     batch_rows * record_bytes,
@@ -114,7 +157,11 @@ mod tests {
                     &mut &records[..],
                     &mut &labels[..],
                     &output.file,
-                    &mut [0],
+                    &mut Lists {
+                        bases: &[0],
+                        counts: &[1],
+                        filled: vec![0],
+                    },
                     1,
                     8,
                     1

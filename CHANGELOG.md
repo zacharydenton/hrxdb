@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Store each disk posting list as columns -- IDs, inverse norms, then FP16 rows
+  -- so a block's norms and rows upload straight from the read buffer. This
+  removes a per-row repacking copy of every uncached block. The file version
+  is now 2; version 1 indexes are refused and must be rebuilt.
+
 - Train disk centroids and assign postings across all cores. Labels are
   computed in parallel and summed in row order, so indexes are bit-identical
   to a serial build; a 10.4M x 768 build drops from about 40 to 11 minutes.

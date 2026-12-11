@@ -56,22 +56,18 @@ fn disk_build_roundtrip_and_publication() -> hrxdb::Result<()> {
     assert_eq!(index.len(), data.len());
     // IDs remain strictly increasing within each list and occur once overall.
     let mut seen = vec![false; data.len()];
-    let mut at = 40 + 4 * (8 + 3 * 4);
-    for list in 0..4 {
-        let count =
-            u64::from_le_bytes(original[40 + list * 8..48 + list * 8].try_into().unwrap()) as usize;
+    let lists = postings(&original, 4);
+    for records in &lists {
         let mut previous = None;
-        for _ in 0..count {
-            let id = u32::from_le_bytes(original[at..at + 4].try_into().unwrap()) as usize;
+        for record in records {
+            let id = u32::from_le_bytes(record[..4].try_into().unwrap()) as usize;
             assert!(!seen[id]);
             assert!(previous.is_none_or(|p| p < id));
             seen[id] = true;
             previous = Some(id);
-            at += 264;
         }
     }
     assert!(seen.into_iter().all(|v| v));
-    assert_eq!(at, original.len());
     Ok(())
 }
 
@@ -263,6 +259,33 @@ fn prefetch_matches_blocking_for_probes_ties_and_exclusions() -> hrxdb::Result<(
     Ok(())
 }
 
+/// Each list's records -- id, inverse norm, padded 128-wide FP16 row -- read
+/// back from its columns: the list's ids, then its norms, then its vectors.
+fn postings(file: &[u8], lists: usize) -> Vec<Vec<Vec<u8>>> {
+    const VECTOR: usize = 256;
+    let mut at = 40 + lists * (8 + 3 * 4);
+    let mut out = Vec::with_capacity(lists);
+    for list in 0..lists {
+        let n = u64::from_le_bytes(file[40 + list * 8..48 + list * 8].try_into().unwrap()) as usize;
+        let (ids, norms, vectors) = (at, at + n * 4, at + n * 8);
+        out.push(
+            (0..n)
+                .map(|row| {
+                    [
+                        &file[ids + row * 4..ids + row * 4 + 4],
+                        &file[norms + row * 4..norms + row * 4 + 4],
+                        &file[vectors + row * VECTOR..vectors + (row + 1) * VECTOR],
+                    ]
+                    .concat()
+                })
+                .collect(),
+        );
+        at += n * (8 + VECTOR);
+    }
+    assert_eq!(at, file.len());
+    out
+}
+
 #[test]
 fn single_list_copy_preserves_the_partitioned_posting_payload() -> hrxdb::Result<()> {
     let one = TestFile::new();
@@ -281,14 +304,9 @@ fn single_list_copy_preserves_the_partitioned_posting_payload() -> hrxdb::Result
     DiskIndex::build(&partitioned.0, 3, &data, options(4))?;
     let a = std::fs::read(&one.0)?;
     let b = std::fs::read(&partitioned.0)?;
-    let mut records: Vec<_> = b[40 + 4 * (8 + 3 * 4)..]
-        .as_chunks::<264>()
-        .0
-        .iter()
-        .map(|r| r.as_slice())
-        .collect();
+    let mut records: Vec<_> = postings(&b, 4).concat();
     records.sort_unstable_by_key(|r| u32::from_le_bytes(r[..4].try_into().unwrap()));
-    assert_eq!(a[40 + 8 + 3 * 4..], records.concat());
+    assert_eq!(postings(&a, 1).concat(), records);
     Ok(())
 }
 

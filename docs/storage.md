@@ -117,7 +117,9 @@ println!("{:?}", worker.stats());
 The builder normalizes and quantizes vectors using the resident corpus encoding.
 A bounded, deterministic reservoir sample trains spherical k-means centroids on
 the CPU. Rows are assigned to contiguous posting lists, each ordered by original
-insertion ID. Each posting stores a u32 ID, FP32 inverse norm and padded FP16 row.
+insertion ID. A list stores its u32 IDs, then its FP32 inverse norms, then its
+padded FP16 rows, each column contiguous, so a block's norms and rows upload
+straight from the read buffer without repacking.
 Centroids and a list-count directory precede the payload in a versioned,
 little-endian file. Original insertion positions remain public IDs.
 

@@ -13,7 +13,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-const MAGIC: &[u8; 8] = b"HRXIVF\0\x01";
+const MAGIC: &[u8; 8] = b"HRXIVF\0\x02";
 const HEADER: u64 = 40;
 const MAX_LISTS: usize = 65_536;
 
@@ -373,20 +373,32 @@ impl DiskIndex {
         let payload = HEADER + options.lists as u64 * (8 + dimensions as u64 * 4);
         file.set_len(payload + count as u64 * record_bytes as u64)
             .map_err(io)?;
-        let mut cursors = Vec::with_capacity(options.lists);
+        let mut bases = Vec::with_capacity(options.lists);
         let mut at = payload;
         for &n in &counts {
-            cursors.push(at);
+            bases.push(at);
             at += n as u64 * record_bytes as u64;
         }
+        let mut layout = scatter::Lists {
+            bases: &bases,
+            counts: &counts,
+            filled: vec![0; options.lists],
+        };
+        let mut spool_file = &spool.file;
+        spool_file.seek(SeekFrom::Start(0)).map_err(io)?;
+        let mut reader = BufReader::new(spool_file);
         if options.lists == 1 {
-            let mut spool_file = &spool.file;
-            spool_file.seek(SeekFrom::Start(0)).map_err(io)?;
-            std::io::copy(&mut spool_file, &mut file).map_err(io)?;
+            // Every row is in list zero; no assignments were spooled.
+            scatter::scatter(
+                &mut reader,
+                &mut std::io::repeat(0),
+                &output.file,
+                &mut layout,
+                count,
+                record_bytes,
+                scatter::BATCH_BYTES,
+            )?;
         } else {
-            let mut spool_file = &spool.file;
-            spool_file.seek(SeekFrom::Start(0)).map_err(io)?;
-            let mut reader = BufReader::new(spool_file);
             let mut assign_file = &assignments.file;
             assign_file.seek(SeekFrom::Start(0)).map_err(io)?;
             let mut labels = BufReader::new(assign_file);
@@ -394,7 +406,7 @@ impl DiskIndex {
                 &mut reader,
                 &mut labels,
                 &output.file,
-                &mut cursors,
+                &mut layout,
                 count,
                 record_bytes,
                 scatter::BATCH_BYTES,
@@ -503,8 +515,6 @@ pub struct DiskSearcher {
     manager: hrx::residency::ResidencyManager,
     read_buffers: [Vec<u8>; 2],
     prefetch: bool,
-    vectors: Vec<u8>,
-    norms: Vec<u8>,
     ids: Vec<u32>,
     stats: DiskSearchStats,
     cache: BlockCache<CachedBlock>,
@@ -543,8 +553,6 @@ impl DiskSearcher {
             manager,
             read_buffers: Default::default(),
             prefetch: options.prefetch,
-            vectors: Vec::new(),
-            norms: Vec::new(),
             ids: Vec::new(),
             stats: DiskSearchStats::default(),
             cache: BlockCache::new(options.cache_bytes, slot_bytes),
@@ -608,15 +616,18 @@ impl DiskSearcher {
             .sum::<usize>()
             - pinned.len();
         let prefetch = self.prefetch && misses > 1;
-        let requests = selected.into_iter().flat_map(move |(list, offset, count)| {
+        let requests = selected.into_iter().flat_map(move |(list, base, count)| {
             let cached_keys = cached_keys.clone();
             (0..count).step_by(capacity).map(move |start| {
-                let offset = offset + (start * record_bytes) as u64;
+                let offset = base + (start * record_bytes) as u64;
                 ReadRequest {
                     list,
                     rows: (count - start).min(capacity),
                     offset,
                     cached: cached_keys.contains(&offset),
+                    base,
+                    count,
+                    start,
                 }
             })
         });
@@ -652,30 +663,28 @@ impl DiskSearcher {
                     cached_graph = entry.graph.take();
                     stats.cache_hits += 1;
                 } else {
-                    self.vectors.clear();
-                    self.norms.clear();
+                    // The block arrives as its ids, norms and vectors, each
+                    // contiguous, so the norms and vectors upload in place.
+                    let (ids, rest) = records.split_at(rows * 4);
+                    let (norms, vectors) = rest.split_at(rows * 4);
                     self.ids.clear();
-                    for record in records.chunks_exact(record_bytes) {
-                        let id = u32::from_le_bytes(record[..4].try_into().unwrap());
+                    for &id in ids.as_chunks::<4>().0 {
+                        let id = u32::from_le_bytes(id);
                         if id as usize >= self.index.count || previous.is_some_and(|p| p >= id) {
                             return Err(invalid("invalid or unordered disk posting ID"));
                         }
                         previous = Some(id);
                         self.ids.push(id);
-                        self.norms.extend_from_slice(&record[4..8]);
-                        self.vectors.extend_from_slice(&record[8..]);
                     }
                     self.worker.stream.synchronize()?;
                     // Every upload covers exactly its view; private tail rows are
                     // excluded by the block corpus's logical count.
-                    self.worker.stream.upload(
-                        self.storage.data.try_slice(0, self.vectors.len())?,
-                        &self.vectors,
-                    )?;
-                    self.worker.stream.upload(
-                        self.storage.norms.try_slice(0, self.norms.len())?,
-                        &self.norms,
-                    )?;
+                    self.worker
+                        .stream
+                        .upload(self.storage.data.try_slice(0, vectors.len())?, vectors)?;
+                    self.worker
+                        .stream
+                        .upload(self.storage.norms.try_slice(0, norms.len())?, norms)?;
                     stats.cache_misses += 1;
                     stats.bytes += (rows * record_bytes) as u64;
                     stats.uploaded_bytes += (rows * (self.index.padded * 2 + 4)) as u64;
@@ -831,8 +840,42 @@ struct CachedBlock {
 struct ReadRequest {
     list: usize,
     rows: usize,
+    /// The block's identity in the GPU cache.
     offset: u64,
     cached: bool,
+    /// The list's region in the file, its row count, and the block's first row.
+    base: u64,
+    count: usize,
+    start: usize,
+}
+
+/// Read a block's ids, inverse norms and vectors into `buffer`, in that order.
+///
+/// A list's region holds its ids, then its norms, then its vectors, each in
+/// row order, so a block is a run of each column.
+fn read_block(
+    file: &File,
+    request: &ReadRequest,
+    record_bytes: usize,
+    buffer: &mut Vec<u8>,
+) -> Result<()> {
+    let vector_bytes = record_bytes - 8;
+    let rows = request.rows;
+    buffer.resize(rows * record_bytes, 0);
+    let (ids, rest) = buffer.split_at_mut(rows * 4);
+    let (norms, vectors) = rest.split_at_mut(rows * 4);
+    let count = request.count as u64;
+    let start = request.start as u64;
+    file.read_exact_at(ids, request.base + start * 4)
+        .map_err(io)?;
+    file.read_exact_at(norms, request.base + count * 4 + start * 4)
+        .map_err(io)?;
+    file.read_exact_at(
+        vectors,
+        request.base + count * 8 + start * vector_bytes as u64,
+    )
+    .map_err(io)?;
+    Ok(())
 }
 
 fn read_blocks(
@@ -849,9 +892,7 @@ fn read_blocks(
                 consume(request, &[])?;
                 continue;
             }
-            buffers[0].resize(request.rows * record_bytes, 0);
-            file.read_exact_at(&mut buffers[0], request.offset)
-                .map_err(io)?;
+            read_block(file, &request, record_bytes, &mut buffers[0])?;
             consume(request, &buffers[0])?;
         }
         return Ok(());
@@ -873,9 +914,7 @@ fn read_blocks(
                 let Ok(mut buffer) = free_rx.recv() else {
                     break;
                 };
-                buffer.resize(request.rows * record_bytes, 0);
-                file.read_exact_at(&mut buffer, request.offset)
-                    .map_err(io)?;
+                read_block(file, &request, record_bytes, &mut buffer)?;
                 if ready_tx.send((request, buffer)).is_err() {
                     break;
                 }
@@ -953,27 +992,47 @@ fn block_corpus(
 mod read_tests {
     use super::*;
 
-    fn fixture() -> Temporary {
-        let temporary = Temporary::new(&std::env::temp_dir().join("hrxdb-reader")).unwrap();
-        (&temporary.file)
-            .write_all(&(0..32).collect::<Vec<u8>>())
-            .unwrap();
-        temporary
+    /// One list of eight rows: four-byte ids, four-byte norms and two-byte
+    /// vectors, each column contiguous.
+    pub(super) const COUNT: usize = 8;
+    pub(super) const RECORD: usize = 10;
+
+    pub(super) fn fixture(name: &str) -> (Temporary, Vec<u8>) {
+        let bytes: Vec<u8> = (0..(COUNT * RECORD) as u8).collect();
+        let temporary = Temporary::new(&std::env::temp_dir().join(name)).unwrap();
+        (&temporary.file).write_all(&bytes).unwrap();
+        (temporary, bytes)
+    }
+    /// What a block of `rows` from `start` reads: its run of each column.
+    pub(super) fn block(bytes: &[u8], start: usize, rows: usize) -> Vec<u8> {
+        let vector = RECORD - 8;
+        [
+            &bytes[start * 4..(start + rows) * 4],
+            &bytes[COUNT * 4 + start * 4..COUNT * 4 + (start + rows) * 4],
+            &bytes[COUNT * 8 + start * vector..COUNT * 8 + (start + rows) * vector],
+        ]
+        .concat()
+    }
+    pub(super) fn request(start: usize, rows: usize, cached: bool) -> ReadRequest {
+        ReadRequest {
+            cached,
+            list: 0,
+            rows,
+            offset: start as u64,
+            base: 0,
+            count: COUNT,
+            start,
+        }
     }
     fn requests() -> impl Iterator<Item = ReadRequest> + Send {
-        [(4, 4), (0, 2), (8, 3)]
+        [(2, 2), (0, 1), (4, 3)]
             .into_iter()
-            .map(|(offset, rows)| ReadRequest {
-                cached: false,
-                list: 0,
-                rows,
-                offset,
-            })
+            .map(|(start, rows)| request(start, rows, false))
     }
 
     #[test]
     fn positional_reads_preserve_order_and_reuse_two_buffers() -> Result<()> {
-        let fixture = fixture();
+        let (fixture, bytes) = fixture("hrxdb-reader");
         for prefetch in [false, true] {
             let mut buffers = Default::default();
             for _ in 0..3 {
@@ -981,7 +1040,7 @@ mod read_tests {
                 read_blocks(
                     &fixture.file,
                     requests(),
-                    1,
+                    RECORD,
                     prefetch,
                     &mut buffers,
                     |_, data| {
@@ -989,9 +1048,19 @@ mod read_tests {
                         Ok(())
                     },
                 )?;
-                assert_eq!(seen, [vec![4, 5, 6, 7], vec![0, 1], vec![8, 9, 10]]);
-                assert!(buffers.iter().all(|b| b.capacity() <= 8));
-                assert_eq!((&fixture.file).stream_position().unwrap(), 32);
+                assert_eq!(
+                    seen,
+                    [
+                        block(&bytes, 2, 2),
+                        block(&bytes, 0, 1),
+                        block(&bytes, 4, 3)
+                    ]
+                );
+                assert!(buffers.iter().all(|b| b.capacity() <= 2 * 3 * RECORD));
+                assert_eq!(
+                    (&fixture.file).stream_position().unwrap(),
+                    (COUNT * RECORD) as u64
+                );
                 if prefetch {
                     assert!(buffers.iter().all(|b| b.capacity() > 0));
                 }
@@ -1002,29 +1071,23 @@ mod read_tests {
 
     #[test]
     fn cancellation_and_io_failures_release_the_reader_and_allow_retry() -> Result<()> {
-        let fixture = fixture();
+        let (fixture, _) = fixture("hrxdb-reader-failure");
         for prefetch in [false, true] {
             let mut buffers = Default::default();
-            let many = (0..100).map(|_| ReadRequest {
-                cached: false,
-                list: 0,
-                rows: 1,
-                offset: 0,
-            });
-            let failure = read_blocks(&fixture.file, many, 1, prefetch, &mut buffers, |_, _| {
-                Err(invalid("consumer stopped"))
-            });
+            let many = (0..100).map(|_| request(0, 1, false));
+            let failure = read_blocks(
+                &fixture.file,
+                many,
+                RECORD,
+                prefetch,
+                &mut buffers,
+                |_, _| Err(invalid("consumer stopped")),
+            );
             assert!(matches!(failure, Err(Error::Message(m)) if m == "consumer stopped"));
             let failure = read_blocks(
                 &fixture.file,
-                [ReadRequest {
-                    cached: false,
-                    list: 0,
-                    rows: 4,
-                    offset: 31,
-                }]
-                .into_iter(),
-                1,
+                [request(7, 4, false)].into_iter(),
+                RECORD,
                 prefetch,
                 &mut buffers,
                 |_, _| panic!("failed read must not reach consumer"),
@@ -1034,7 +1097,7 @@ mod read_tests {
             read_blocks(
                 &fixture.file,
                 requests(),
-                1,
+                RECORD,
                 prefetch,
                 &mut buffers,
                 |r, _| {
@@ -1042,11 +1105,11 @@ mod read_tests {
                     Ok(())
                 },
             )?;
-            assert_eq!(rows, 9);
+            assert_eq!(rows, 6);
             read_blocks(
                 &fixture.file,
                 std::iter::empty(),
-                1,
+                RECORD,
                 prefetch,
                 &mut buffers,
                 |_, _| panic!("empty read must not reach consumer"),
@@ -1058,33 +1121,28 @@ mod read_tests {
 
 #[cfg(test)]
 mod cache_tests {
+    use super::read_tests::{RECORD, block, fixture, request};
     use super::*;
 
     #[test]
     fn reader_skips_cached_blocks_without_recycling_extra_buffers() -> Result<()> {
-        let file = Temporary::new(&std::env::temp_dir().join("hrxdb-cached-reader"))?;
-        (&file.file).write_all(&[10, 20, 30, 40]).map_err(io)?;
+        let (file, bytes) = fixture("hrxdb-cached-reader");
         for prefetch in [false, true] {
             let mut buffers = Default::default();
             for all_hits in [false, true] {
-                let requests = (0..8).map(|i| ReadRequest {
-                    list: 0,
-                    rows: 1,
-                    offset: if i % 2 == 0 { u64::MAX } else { i / 2 },
-                    cached: all_hits || i % 2 == 0,
-                });
+                let requests = (0..8).map(|i| request(i / 2, 1, all_hits || i % 2 == 0));
                 let mut seen = 0;
                 read_blocks(
                     &file.file,
                     requests,
-                    1,
+                    RECORD,
                     prefetch,
                     &mut buffers,
-                    |r, bytes| {
+                    |r, data| {
                         if r.cached {
-                            assert!(bytes.is_empty());
+                            assert!(data.is_empty());
                         } else {
-                            assert_eq!(bytes, [10 * (r.offset + 1) as u8]);
+                            assert_eq!(data, block(&bytes, r.start, 1));
                         }
                         seen += 1;
                         Ok(())
