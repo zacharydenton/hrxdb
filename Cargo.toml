@@ -39,3 +39,9 @@ unsafe_op_in_unsafe_fn = "deny"
 [[bin]]
 name = "hrxdb-bench"
 path = "src/bin/bench.rs"
+
+# `Target::loom_record` and gfx906 wave64 compilation are not yet on crates.io.
+# The same revision consum's native crate patches in, so the two resolve to one
+# hrx-rs.
+[patch.crates-io]
+hrx-rs = { git = "https://github.com/zacharydenton/hrx-rs", rev = "12d617a6ca6e24a46969fdb1bb23f8bfe92499b6" }

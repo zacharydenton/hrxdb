@@ -1005,8 +1005,7 @@ dependencies = [
 [[package]]
 name = "hrx-rs"
 version = "0.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "14ae59ae3fb6699c2c3f2f85863d32fd9b3255d727a76588802a7e176d9b375f"
+source = "git+https://github.com/zacharydenton/hrx-rs?rev=12d617a6ca6e24a46969fdb1bb23f8bfe92499b6#12d617a6ca6e24a46969fdb1bb23f8bfe92499b6"
 dependencies = [
  "flate2",
  "hf-hub",
