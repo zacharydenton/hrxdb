@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Train disk centroids and assign postings across all cores. Labels are
+  computed in parallel and summed in row order, so indexes are bit-identical
+  to a serial build; a 10.4M x 768 build drops from about 40 to 11 minutes.
+
 - Batch multi-list posting construction into bounded, list-grouped positional
   writes, preserving the disk format and insertion order without per-row seeks.
 

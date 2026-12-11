@@ -151,6 +151,57 @@ impl Drop for Temporary {
     }
 }
 
+/// The nearest centroid of each row, computed across the machine's cores.
+///
+/// Each thread takes a contiguous run of rows and the labels come back in row
+/// order, so the result is the same as assigning the rows one at a time.
+fn nearest_each<'a, R>(rows: &'a [R], centroids: &[f32], dimensions: usize) -> Vec<u32>
+where
+    R: Sync,
+    &'a R: Into<RowRef<'a>>,
+{
+    let mut labels = vec![0u32; rows.len()];
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(rows.len().max(1));
+    let span = rows.len().div_ceil(threads.max(1)).max(1);
+    std::thread::scope(|scope| {
+        for (rows, labels) in rows.chunks(span).zip(labels.chunks_mut(span)) {
+            scope.spawn(move || {
+                let mut decoded = Vec::with_capacity(dimensions);
+                for (row, label) in rows.iter().zip(labels) {
+                    let row: RowRef<'a> = row.into();
+                    let row = match row {
+                        RowRef::Vector(v) => v,
+                        RowRef::Record(r) => {
+                            decode_vector(r, dimensions, &mut decoded);
+                            &decoded[..]
+                        }
+                    };
+                    *label = nearest(row, centroids, dimensions) as u32;
+                }
+            });
+        }
+    });
+    labels
+}
+
+/// A training row, or a spooled record decoded on the thread that assigns it.
+enum RowRef<'a> {
+    Vector(&'a [f32]),
+    Record(&'a [u8]),
+}
+impl<'a> From<&'a Vec<f32>> for RowRef<'a> {
+    fn from(row: &'a Vec<f32>) -> Self {
+        RowRef::Vector(row)
+    }
+}
+impl<'a> From<&'a &'a [u8]> for RowRef<'a> {
+    fn from(record: &'a &'a [u8]) -> Self {
+        RowRef::Record(record)
+    }
+}
+
 fn nearest(row: &[f32], centroids: &[f32], dimensions: usize) -> usize {
     centroids
         .chunks_exact(dimensions)
@@ -185,8 +236,10 @@ fn train(sample: &[Vec<f32>], dimensions: usize, options: DiskBuildOptions) -> V
     }
     for _ in 0..options.iterations {
         let mut sums = vec![0.0f64; centroids.len()];
-        for row in sample {
-            let list = nearest(row, &centroids, dimensions);
+        // Assigned in parallel, summed in row order, as a serial pass would.
+        let labels = nearest_each(sample, &centroids, dimensions);
+        for (row, &list) in sample.iter().zip(&labels) {
+            let list = list as usize;
             for (sum, &v) in sums[list * dimensions..(list + 1) * dimensions]
                 .iter_mut()
                 .zip(row)
@@ -288,13 +341,21 @@ impl DiskIndex {
             spool_file.seek(SeekFrom::Start(0)).map_err(io)?;
             let mut reader = BufReader::new(spool_file);
             let mut writer = BufWriter::new(&assignments.file);
-            record.resize(record_bytes, 0);
-            for _ in 0..count {
-                reader.read_exact(&mut record).map_err(io)?;
-                decode_vector(&record, dimensions, &mut row);
-                let list = nearest(&row, &centroids, dimensions);
-                counts[list] += 1;
-                writer.write_all(&(list as u32).to_le_bytes()).map_err(io)?;
+            // A batch of spooled records at a time, assigned across the cores
+            // and written in record order.
+            const ASSIGN_BATCH: usize = 32_768;
+            let mut batch = vec![0u8; ASSIGN_BATCH * record_bytes];
+            let mut done = 0;
+            while done < count {
+                let n = (count - done).min(ASSIGN_BATCH);
+                let bytes = &mut batch[..n * record_bytes];
+                reader.read_exact(bytes).map_err(io)?;
+                let records: Vec<&[u8]> = bytes.chunks_exact(record_bytes).collect();
+                for list in nearest_each(&records, &centroids, dimensions) {
+                    counts[list as usize] += 1;
+                    writer.write_all(&list.to_le_bytes()).map_err(io)?;
+                }
+                done += n;
             }
             writer.flush().map_err(io)?;
         }
